@@ -789,10 +789,14 @@ impl Workspace {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Read the totals here, on `&self`: reading the `Workspace` entity from
+        // inside the dialog would borrow it while this update already holds it.
+        let history_stats = self.store.history_stats().ok();
         settings_view::open(
             self.settings.clone(),
             self.workspace_root.clone(),
             cx.entity().downgrade(),
+            history_stats,
             window,
             cx,
         );
@@ -1620,6 +1624,47 @@ mod tests {
         assert_eq!(wrap_index(2, 3, 1), 0);
         assert_eq!(wrap_index(1, 3, 1), 2);
         assert_eq!(wrap_index(1, 3, -1), 0);
+    }
+
+    /// Opening Settings runs inside the workspace's own update. The history
+    /// totals must come from `&self`; upgrading and reading the same entity
+    /// would borrow it twice and panic the window shut.
+    mod settings_dialog {
+        use gpui_kit::{AppContext as _, TestAppContext};
+
+        use super::super::Workspace;
+
+        /// The real window root: `open_dialog` needs the component window state
+        /// `base::Root` installs; a bare `add_window_view` does not.
+        fn open(
+            cx: &mut TestAppContext,
+        ) -> (
+            gpui_kit::Entity<Workspace>,
+            &mut gpui_kit::VisualTestContext,
+        ) {
+            let mut built = None;
+            let (_root, cx) = cx.add_window_view(|window, cx| {
+                let workspace = cx.new(|cx| Workspace::new(window, cx));
+                built = Some(workspace.clone());
+                gpui_kit::base::Root::new(workspace, window, cx)
+            });
+            (built.expect("the view built the workspace"), cx)
+        }
+
+        #[gpui_kit::test]
+        fn opening_settings_does_not_reenter_the_workspace(cx: &mut TestAppContext) {
+            cx.update(gpui_kit::init);
+            crate::test_support::init_ui(cx);
+            let _dir = crate::test_support::DataDir::new("open-settings");
+            let (workspace, cx) = open(cx);
+
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                workspace.update(cx, |workspace, cx| workspace.open_settings(window, cx));
+            });
+            cx.run_until_parked();
+        }
     }
 
     /// The focus cycle walks `PanelName::all` and wraps at both ends; a pane in a
