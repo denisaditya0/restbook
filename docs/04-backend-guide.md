@@ -159,7 +159,7 @@ cargo test -- --nocapture   # keep println!/log output
 | | `import/` | `BulkImport`, `Bundle`, and one module per format (B13) |
 | | `testing.rs` | `FakeTransport`, the offline `Transport` for tests and previews (B16) |
 | `transport` | `lib.rs` | `ReqwestTransport`: one tokio runtime on its own thread, pooled clients, `SharedJar` |
-| `store` | `jsonl.rs`, `folder.rs`, `sqlcipher.rs` | `JsonlStore` (dev/fallback), `FolderStore` (Git workspace; history is injected, not chosen), `SqlcipherStore` (app, feature-gated), `MemoryStore` |
+| `store` | `jsonl.rs`, `folder.rs`, `sqlcipher/` | `JsonlStore` (dev/fallback), `FolderStore` (Git workspace; history is injected, not chosen), `SqlcipherStore` (app, feature-gated), `MemoryStore` |
 | `devcli` | `main.rs` | the harness; never a product feature |
 
 Dependencies point one way: `devcli` -> `store`/`transport` -> `core`.

@@ -80,7 +80,12 @@ runner. Build commands are `cargo` plus the `scripts/dev.*` wrappers.
 │   │       ├── lib.rs           MemoryStore + shared store helpers
 │   │       ├── jsonl.rs         JsonlStore (plaintext, dev/fallback)
 │   │       ├── folder.rs        FolderStore (Git-friendly workspace on disk)
-│   │       └── sqlcipher.rs     SqlcipherStore (feature = "sqlcipher")
+│   │       └── sqlcipher/       SqlcipherStore (feature = "sqlcipher")
+│   │           ├── mod.rs       the struct, open(), and the `Store` impl
+│   │           ├── schema.rs    tables, migrations, and the search index
+│   │           ├── history.rs   append, search, restore, and prune
+│   │           ├── collections.rs  collections, environments, globals
+│   │           └── drafts.rs    sent-but-unsaved request rows
 │   ├── devcli/
 │   │   ├── Cargo.toml
 │   │   └── src/

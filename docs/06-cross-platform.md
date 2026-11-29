@@ -13,7 +13,7 @@ installed; treat them as instructions, not as verified recipes.
 | Concern | Where | Notes |
 |---|---|---|
 | Data directory | `crates/app/src/workspace/storage.rs` | `%APPDATA%`, `~/Library/Application Support`, `$XDG_DATA_HOME` (falls back to `~/.local/share`); `RESTBOOK_DATA_DIR` wins. |
-| Master key | `crates/store/Cargo.toml` + `sqlcipher.rs` | Per-target `keyring` backend — see below. |
+| Master key | `crates/store/Cargo.toml` + `sqlcipher/` | Per-target `keyring` backend — see below. |
 | SQLCipher crypto | `libsqlite3-sys` build script | OpenSSL on Windows/Linux, CommonCrypto on macOS. |
 | Window system | GPUI | X11/Wayland on Linux, Cocoa on macOS. Untested here. |
 | Branding | `crates/app/src/branding.rs` + `scripts/package.sh` | One identity, three OS surfaces — see [Branding per OS](#branding-per-os). |
