@@ -455,9 +455,10 @@ jobs:
           fi
 
           # The page lists one line per pull request merged since the previous
-          # tag: what changed, its kind, who sent it, and the PR number. With no
-          # previous tag there is no range to summarise, so the page falls back
-          # to the changelog entry.
+          # tag: what changed, its kind, who sent it, and the PR number. The
+          # changelog entry follows under Details, so the page carries the
+          # user's own words and not only PR titles. With no previous tag there
+          # is no range to summarise, so the page is the changelog entry alone.
           body=$notes
           previous=$(git describe --tags --abbrev=0 --exclude "$TAG" "refs/tags/$TAG" 2>/dev/null || true)
           if [ -n "$previous" ]; then
@@ -484,7 +485,7 @@ jobs:
             done
 
             if [ -n "$items" ]; then
-              body=$(printf "## What's New\n\n%s" "$items")
+              body=$(printf "## What's New\n\n%s\n## Details\n\n%s" "$items" "$notes")
             fi
           fi
 
@@ -503,7 +504,8 @@ jobs:
           # The manifest is derived, never hand-written: the URL follows the
           # repository and tag, and the checksum is computed from the bytes
           # about to be uploaded. Its `notes` is the changelog entry alone — the
-          # update dialog is not the place for a contributor list or PR links.
+          # update dialog is not the place for a contributor list or PR links,
+          # even though the release page repeats that entry under Details.
           assets='{}'
           # Only the package artifacts define the manifest. Anything else that
           # happens to be in this directory (release notes, a stray debug log)
@@ -525,7 +527,7 @@ jobs:
           manifest=latest.json
           # `notes` here is the changelog entry alone: the in-app update dialog
           # says what changed in the user's words, while the release page lists
-          # the pull requests.
+          # the pull requests and then repeats this entry under Details.
           jq -n --arg version "$VERSION" --arg notes "$notes" --argjson assets "$assets" \
             '{version: $version, notes: $notes, assets: $assets}' > "$manifest"
           cat "$manifest"
