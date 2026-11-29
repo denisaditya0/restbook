@@ -24,6 +24,12 @@ Contributors and pull requests are added to the release page by `release.yml`;
 do not write them here.
 -->
 
+## 0.3.1
+
+- **Opening Settings no longer closes the window.** The history totals added in
+  0.3.0 were read while the window was still building, which shut it down; the
+  Storage page now loads them normally.
+
 ## 0.3.0
 
 - **History takes less space.** Stored response bodies are compressed before
