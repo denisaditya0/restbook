@@ -24,6 +24,17 @@ Contributors and pull requests are added to the release page by `release.yml`;
 do not write them here.
 -->
 
+## 0.3.0
+
+- **History takes less space.** Stored response bodies are compressed before
+  they are encrypted, so the same history occupies less disk, and history you
+  already have keeps working.
+- **Each history row shows its size.** A stored response's size is shown beside
+  its age, so you can tell a small reply from a large one without opening it.
+- **Settings › Storage totals your history.** A read-only section reports how
+  much space history uses, how many sends it holds, and the largest stored
+  response.
+
 ## 0.2.8
 
 - **Settings shows what a new version changes.** The update offer now includes
