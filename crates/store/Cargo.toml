@@ -10,7 +10,14 @@ default = []
 # Encrypted history. Enabling this builds SQLCipher from source (needs a C
 # toolchain and a few minutes on first build) and links libcrypto
 # dynamically, so `OPENSSL_DIR` has to point at an OpenSSL tree.
-sqlcipher = ["dep:base64", "dep:chrono", "dep:keyring", "dep:rand", "dep:rusqlite"]
+sqlcipher = [
+    "dep:base64",
+    "dep:chrono",
+    "dep:keyring",
+    "dep:rand",
+    "dep:rusqlite",
+    "dep:zstd",
+]
 # The same store, but OpenSSL is compiled with the crate and linked
 # statically: no `OPENSSL_DIR`, no `libcrypto` beside the executable, nothing
 # for a loader to fail to find. Needs a complete `perl` on the build machine
@@ -36,6 +43,9 @@ rand = { version = "0.8", optional = true }
 # static build instead — see the feature list above and
 # `docs/06-cross-platform.md`.
 rusqlite = { version = "0.42", features = ["bundled-sqlcipher"], optional = true }
+# Compresses response bodies before they are inserted. Bundled by default, so it
+# needs no system libzstd; C is already part of this build through SQLCipher.
+zstd = { workspace = true, optional = true }
 
 # The OS credential store. keyring 3 has no default backend, and without one it
 # silently `pub use mock` — an in-memory store. The master key would then change

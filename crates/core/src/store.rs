@@ -52,6 +52,7 @@ impl HistoryEntry {
             url: self.url.clone(),
             status: self.response.status,
             at: self.response.received_at.to_rfc3339(),
+            size_bytes: Some(self.response.body.len() as u64),
         }
     }
 }
@@ -64,6 +65,21 @@ pub struct HistoryHit {
     pub url: String,
     pub status: u16,
     pub at: String,
+    /// The stored response body's length. `None` when the backend cannot know
+    /// it, which an old row reads as unknown rather than as zero bytes.
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+}
+
+/// Read-only facts about the stored history, for the storage readout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryStats {
+    /// Bytes the history occupies on disk. `None` for an in-memory store.
+    pub database_bytes: Option<u64>,
+    /// How many sends are stored.
+    pub executions: u64,
+    /// The largest stored response body, in bytes.
+    pub largest_response_bytes: u64,
 }
 
 /// The narrowing a history search applies before its row limit.
@@ -180,6 +196,10 @@ pub trait Store: Send + Sync + 'static {
     /// The full entry behind a [`HistoryHit`], so a list row can restore the
     /// request it came from (params, headers, body, auth) and be re-sent.
     fn get_history(&self, id: i64) -> Result<Option<HistoryEntry>>;
+
+    /// Read-only facts about the stored history: how much space it occupies,
+    /// how many sends it holds, and the largest stored response.
+    fn history_stats(&self) -> Result<HistoryStats>;
 
     /// Drop the oldest history entries so no more than `keep` remain, returning
     /// how many were removed. The retention cap is an app preference, so the

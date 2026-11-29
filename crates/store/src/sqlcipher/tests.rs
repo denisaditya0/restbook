@@ -816,3 +816,130 @@ fn the_database_and_its_directory_are_private() {
     assert_eq!(dir_mode, 0o700, "the database directory should be private");
     assert_eq!(file_mode, 0o600, "the database should be private");
 }
+
+/// A body large enough to compress is stored zstd-compressed, and reading it
+/// back returns the exact original bytes, not a lossy preview.
+#[test]
+fn a_compressible_body_roundtrips_byte_for_byte() {
+    let _guard = exclusive();
+    let dir = test_dir("restbook-sqlcipher-codec-test");
+    let store = open_test(dir.join("history.db")).unwrap();
+
+    let original = b"A".repeat(64 * 1024);
+    let mut entry = sample_entry();
+    entry.response.body = original.clone().into();
+    let id = store.append_history(&entry).unwrap();
+
+    let (codec, stored_len): (String, i64) = {
+        let conn = store
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        conn.query_row(
+            "SELECT body_codec, length(body) FROM executions WHERE id = ?1",
+            rusqlite::params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(codec, "zstd");
+    assert!(
+        stored_len < original.len() as i64,
+        "a repetitive body should shrink on disk"
+    );
+
+    let loaded = store.get_history(id).unwrap().unwrap();
+    assert_eq!(loaded.response.body.as_bytes(), original.as_slice());
+
+    // The size on the row is the real body length, not the compressed one.
+    let hit = &store
+        .search_history("example.com", &HistoryFilter::default(), 10)
+        .unwrap()[0];
+    assert_eq!(hit.size_bytes, Some(original.len() as u64));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A row written before bodies moved out of the JSON blob keeps its base64 body
+/// readable, and a database can hold it beside a newly written compressed row.
+#[test]
+fn a_mixed_database_reads_legacy_and_codec_bodies() {
+    let _guard = exclusive();
+    let dir = test_dir("restbook-sqlcipher-mixed-test");
+    let store = open_test(dir.join("history.db")).unwrap();
+
+    let legacy_body = b"legacy bytes";
+    let legacy_response = serde_json::json!({
+        "status": 201,
+        "headers": [],
+        "body_b64": BASE64.encode(legacy_body),
+        "duration_ms": 5,
+        "received_at": 1_700_000_000_000i64,
+    })
+    .to_string();
+
+    let legacy_id = {
+        let conn = store
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        conn.execute(
+            "INSERT INTO requests (method, url, url_key, name, body, request_json, updated_at)
+             VALUES ('GET', 'https://old.example/legacy', 'GET https://old.example/legacy', '', 'null', '', 0)",
+            [],
+        )
+        .unwrap();
+        let request_id = conn.last_insert_rowid();
+        // A pre-codec row: `body` and `body_codec` keep their defaults.
+        conn.execute(
+            "INSERT INTO executions
+                 (request_id, status, duration_ms, size_bytes, received_at, response,
+                  origin_kind, origin_id)
+             VALUES (?1, 201, 5, ?2, 1700000000000, ?3, 'standalone', '')",
+            rusqlite::params![request_id, legacy_body.len() as i64, legacy_response],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+
+    let mut fresh = sample_entry();
+    fresh.url = "https://new.example/fresh".to_owned();
+    fresh.request.url = fresh.url.clone();
+    fresh.response.body = b"B".repeat(16 * 1024).into();
+    let fresh_id = store.append_history(&fresh).unwrap();
+
+    let legacy = store.get_history(legacy_id).unwrap().unwrap();
+    assert_eq!(legacy.response.status, 201);
+    assert_eq!(legacy.response.body.as_bytes(), legacy_body);
+
+    let fresh = store.get_history(fresh_id).unwrap().unwrap();
+    assert_eq!(fresh.response.body.as_bytes(), b"B".repeat(16 * 1024));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The storage readout reports how many sends are stored, the largest body, and
+/// the database file size, without reading any body.
+#[test]
+fn history_stats_reports_size_count_and_largest() {
+    let _guard = exclusive();
+    let dir = test_dir("restbook-sqlcipher-stats-test");
+    let store = open_test(dir.join("history.db")).unwrap();
+
+    let mut small = sample_entry();
+    small.response.body = b"tiny".to_vec().into();
+    store.append_history(&small).unwrap();
+
+    let mut large = sample_entry();
+    large.url = "https://example.com/large".to_owned();
+    large.request.url = large.url.clone();
+    large.response.body = vec![0u8; 4096].into();
+    store.append_history(&large).unwrap();
+
+    let stats = store.history_stats().unwrap();
+    assert_eq!(stats.executions, 2);
+    assert_eq!(stats.largest_response_bytes, 4096);
+    assert!(stats.database_bytes.unwrap() > 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

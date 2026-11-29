@@ -6,6 +6,46 @@ use rusqlite::{params, params_from_iter};
 use super::schema::{rebuild_history_fts, CREATE_HISTORY_FTS};
 use super::*;
 
+/// `executions.body_codec` values. `legacy` is a row whose body is still the
+/// base64 string inside `executions.response`; it is read, never written.
+const CODEC_LEGACY: &str = "legacy";
+const CODEC_PLAIN: &str = "plain";
+const CODEC_ZSTD: &str = "zstd";
+
+/// zstd's default level. Compression is per body and runs on the send path, so
+/// a cheap level keeps a large response from stalling the store.
+const ZSTD_LEVEL: i32 = 3;
+
+/// Store a body in the compressed column only when compressing actually shrinks
+/// it; a small or already-compressed body stays `plain`, so a later read is a
+/// copy rather than a decompress that would give back the same bytes.
+fn encode_body(bytes: &[u8]) -> (&'static str, Vec<u8>) {
+    match zstd::bulk::compress(bytes, ZSTD_LEVEL) {
+        Ok(compressed) if compressed.len() < bytes.len() => (CODEC_ZSTD, compressed),
+        _ => (CODEC_PLAIN, bytes.to_vec()),
+    }
+}
+
+/// Rebuild a stored body. `size` is the uncompressed length recorded at append
+/// time, which bounds the decompress so a corrupt length cannot allocate a
+/// body far larger than the one that was stored. The empty codec is a row that
+/// predates the column, and its body is still base64 inside the JSON row.
+fn decode_body(
+    stored: &StoredResponse,
+    body: Option<Vec<u8>>,
+    codec: &str,
+    size: u64,
+) -> Result<Vec<u8>> {
+    match codec {
+        CODEC_ZSTD => zstd::bulk::decompress(&body.unwrap_or_default(), size as usize)
+            .map_err(|error| Error::Store(format!("stored response body: {error}"))),
+        CODEC_PLAIN => Ok(body.unwrap_or_default()),
+        _ => BASE64
+            .decode(&stored.body_b64)
+            .map_err(|error| Error::Store(format!("stored response body: {error}"))),
+    }
+}
+
 pub(super) fn append_history(store: &SqlcipherStore, entry: &HistoryEntry) -> Result<i64> {
     let mut conn = store
         .conn
@@ -16,10 +56,13 @@ pub(super) fn append_history(store: &SqlcipherStore, entry: &HistoryEntry) -> Re
     let received_at = entry.response.received_at.timestamp_millis();
     let (origin_kind, origin_id) = origin_parts(&entry.origin);
 
+    // Metadata keeps its JSON row; the body moves out to a BLOB so it is not
+    // base64-inflated before the page is encrypted.
+    let (body_codec, stored_body) = encode_body(entry.response.body.as_bytes());
     let stored_response = StoredResponse {
         status: entry.response.status,
         headers: entry.response.headers.clone(),
-        body_b64: BASE64.encode(entry.response.body.as_bytes()),
+        body_b64: String::new(),
         duration_ms: entry.response.duration_ms,
         received_at,
         final_url: entry.response.final_url.clone(),
@@ -62,8 +105,8 @@ pub(super) fn append_history(store: &SqlcipherStore, entry: &HistoryEntry) -> Re
     tx.execute(
         "INSERT INTO executions
              (request_id, status, duration_ms, size_bytes, received_at, response,
-              origin_kind, origin_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+              origin_kind, origin_id, body, body_codec)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             request_id,
             entry.response.status,
@@ -73,6 +116,8 @@ pub(super) fn append_history(store: &SqlcipherStore, entry: &HistoryEntry) -> Re
             serde_json::to_string(&stored_response)?,
             origin_kind,
             origin_id,
+            stored_body,
+            body_codec,
         ],
     )
     .map_err(db_error)?;
@@ -132,7 +177,7 @@ pub(super) fn get_history(store: &SqlcipherStore, id: i64) -> Result<Option<Hist
 
     let row = conn.query_row(
         "SELECT r.method, r.url, r.name, r.body, r.request_json, e.response,
-                e.origin_kind, e.origin_id
+                e.origin_kind, e.origin_id, e.body, e.body_codec, e.size_bytes
          FROM executions e
          JOIN requests r ON r.id = e.request_id
          WHERE e.id = ?1",
@@ -147,11 +192,26 @@ pub(super) fn get_history(store: &SqlcipherStore, id: i64) -> Result<Option<Hist
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
                 row.get::<_, String>(7)?,
+                row.get::<_, Option<Vec<u8>>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, i64>(10)?,
             ))
         },
     );
 
-    let (method, url, name, body, request_json, response_json, origin_kind, origin_id) = match row {
+    let (
+        method,
+        url,
+        name,
+        body,
+        request_json,
+        response_json,
+        origin_kind,
+        origin_id,
+        stored_body,
+        body_codec,
+        size_bytes,
+    ) = match row {
         Ok(row) => row,
         Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
         Err(error) => return Err(db_error(error)),
@@ -172,9 +232,12 @@ pub(super) fn get_history(store: &SqlcipherStore, id: i64) -> Result<Option<Hist
 
     let stored: StoredResponse = serde_json::from_str(&response_json)
         .map_err(|error| Error::Store(format!("stored response: {error}")))?;
-    let body = BASE64
-        .decode(&stored.body_b64)
-        .map_err(|error| Error::Store(format!("stored response body: {error}")))?;
+    let body = decode_body(
+        &stored,
+        stored_body,
+        body_codec.as_deref().unwrap_or(CODEC_LEGACY),
+        size_bytes.max(0) as u64,
+    )?;
     let received_at =
         chrono::DateTime::from_timestamp_millis(stored.received_at).unwrap_or_default();
 
@@ -208,7 +271,7 @@ pub(super) fn history_for_origin(
 
     let (kind, id) = origin_parts(origin);
     let mut sql = String::from(
-        "SELECT e.id, r.method, r.url, e.status, e.received_at
+        "SELECT e.id, r.method, r.url, e.status, e.received_at, e.size_bytes
          FROM executions e
          JOIN requests r ON r.id = e.request_id
          WHERE e.origin_kind = ?1 AND e.origin_id = ?2",
@@ -408,7 +471,7 @@ fn search_history_like(
     let pattern = format!("%{}%", query.to_ascii_lowercase());
 
     let mut sql = String::from(
-        "SELECT e.id, r.method, r.url, e.status, e.received_at
+        "SELECT e.id, r.method, r.url, e.status, e.received_at, e.size_bytes
          FROM executions e
          JOIN requests r ON r.id = e.request_id
          WHERE (lower(r.url) LIKE ?1
@@ -448,7 +511,7 @@ fn search_history_fts(
     let phrase = format!("\"{}\"", query.replace('"', "\"\""));
 
     let mut sql = String::from(
-        "SELECT e.id, r.method, r.url, e.status, e.received_at
+        "SELECT e.id, r.method, r.url, e.status, e.received_at, e.size_bytes
          FROM history_fts f
          JOIN executions e ON e.id = f.rowid
          JOIN requests r ON r.id = e.request_id
@@ -524,6 +587,7 @@ fn push_filter(
 
 fn history_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryHit> {
     let received_at: i64 = row.get(4)?;
+    let size_bytes: i64 = row.get(5)?;
     Ok(HistoryHit {
         id: row.get(0)?,
         method: row.get(1)?,
@@ -532,6 +596,53 @@ fn history_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryHit> {
         at: chrono::DateTime::from_timestamp_millis(received_at)
             .map(|at| at.to_rfc3339())
             .unwrap_or_default(),
+        size_bytes: Some(size_bytes.max(0) as u64),
+    })
+}
+
+/// Read-only totals for the storage readout. `page_count * page_size` is the
+/// main database file; the WAL beside it is not counted, because checkpointing
+/// it to measure would write on what is otherwise a read.
+pub(super) fn history_stats(store: &SqlcipherStore) -> Result<HistoryStats> {
+    let conn = store
+        .conn
+        .lock()
+        .map_err(|_| Error::Store("history lock poisoned".to_owned()))?;
+
+    let executions: i64 = conn
+        .query_row("SELECT COUNT(*) FROM executions", [], |row| row.get(0))
+        .map_err(db_error)?;
+    let largest: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(size_bytes), 0) FROM executions",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    let page_count = pragma_i64(&conn, "page_count")?;
+    let page_size = pragma_i64(&conn, "page_size")?;
+
+    Ok(HistoryStats {
+        database_bytes: Some((page_count.max(0) as u64).saturating_mul(page_size.max(0) as u64)),
+        executions: executions.max(0) as u64,
+        largest_response_bytes: largest.max(0) as u64,
+    })
+}
+
+/// Read a `PRAGMA` that returns one number. SQLCipher reports some pages as
+/// text (`cipher_page_size`) while SQLite reports the same pragma as an
+/// integer, so the value is read as a `Value` and coerced rather than typed.
+fn pragma_i64(conn: &Connection, name: &str) -> Result<i64> {
+    let value = conn
+        .query_row(&format!("PRAGMA {name}"), [], |row| {
+            row.get::<_, rusqlite::types::Value>(0)
+        })
+        .map_err(db_error)?;
+    Ok(match value {
+        rusqlite::types::Value::Integer(number) => number,
+        rusqlite::types::Value::Real(number) => number as i64,
+        rusqlite::types::Value::Text(text) => text.parse().unwrap_or(0),
+        _ => 0,
     })
 }
 
@@ -565,6 +676,9 @@ fn origin_from_parts(kind: &str, id: &str) -> Origin {
 struct StoredResponse {
     status: u16,
     headers: Vec<(String, String)>,
+    // Only rows written before the body moved to its own BLOB carry this; a new
+    // row leaves it empty and reads its bytes from the `body` column instead.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     body_b64: String,
     duration_ms: u64,
     received_at: i64,

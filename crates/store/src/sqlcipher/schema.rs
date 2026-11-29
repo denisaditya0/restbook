@@ -45,7 +45,12 @@ CREATE TABLE IF NOT EXISTS executions (
     -- `draft`; `origin_id` is the node id or the draft row id. Old databases
     -- gain these columns in `open` (SQLite has no ADD COLUMN IF NOT EXISTS).
     origin_kind TEXT NOT NULL DEFAULT 'standalone',
-    origin_id   TEXT NOT NULL DEFAULT ''
+    origin_id   TEXT NOT NULL DEFAULT '',
+    -- The response body as a BLOB, optionally zstd-compressed, so it is not
+    -- base64-inflated inside `response`. `body_codec` says how to read it; an
+    -- empty value marks an old row whose body is still base64 in `response`.
+    body        BLOB,
+    body_codec  TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS executions_received_at ON executions(received_at DESC);
@@ -124,6 +129,14 @@ impl SqlcipherStore {
         );
         let _ = conn.execute(
             "ALTER TABLE executions ADD COLUMN origin_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        // The body moved out of the JSON row after the first schema. Existing
+        // rows keep `body_codec = ''`, which reads their base64 body in place;
+        // nothing is rewritten until the row is replaced by a new send.
+        let _ = conn.execute("ALTER TABLE executions ADD COLUMN body BLOB", []);
+        let _ = conn.execute(
+            "ALTER TABLE executions ADD COLUMN body_codec TEXT NOT NULL DEFAULT ''",
             [],
         );
         // Only meaningful once both columns exist. A failure (for example a

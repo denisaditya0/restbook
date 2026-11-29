@@ -40,3 +40,4 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs"] }
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 url = "2"
+zstd = "0.13"
