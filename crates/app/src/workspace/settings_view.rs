@@ -42,6 +42,7 @@ pub(crate) fn open(
     settings: Entity<Settings>,
     workspace_root: Option<PathBuf>,
     workspace: WeakEntity<Workspace>,
+    history_stats: Option<HistoryStats>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -54,12 +55,6 @@ pub(crate) fn open(
     // reports back long after the frame that started it, and the builder is a
     // closure that is rebuilt on every redraw.
     let updates = cx.new(|_| Updates::new());
-
-    // The history totals are read once, like the theme list: the builder below
-    // runs on every frame, and each read locks the database and walks it.
-    let history_stats = workspace
-        .upgrade()
-        .and_then(|workspace| workspace.read(cx).store.history_stats().ok());
 
     window.open_dialog(cx, move |dialog, window, cx| {
         let settings = settings.clone();
