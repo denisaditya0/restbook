@@ -18,6 +18,8 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, WindowExt as _};
 use gpui_kit::*;
 
+use restbook_core::HistoryStats;
+
 use super::settings::{AppSettings, NumberField, SaveOnQuit, Settings};
 use super::updates::{self, Updates};
 use super::{storage, Workspace};
@@ -26,6 +28,7 @@ use crate::icons::IconName;
 use crate::logging;
 use crate::theme::{self, Appearance, Metrics, Palette};
 use crate::updater;
+use crate::util::human_bytes;
 
 /// The value the theme picker uses for the built-in theme, which has no file
 /// name of its own. It is a sentinel rather than an empty string so the menu
@@ -52,6 +55,12 @@ pub(crate) fn open(
     // closure that is rebuilt on every redraw.
     let updates = cx.new(|_| Updates::new());
 
+    // The history totals are read once, like the theme list: the builder below
+    // runs on every frame, and each read locks the database and walks it.
+    let history_stats = workspace
+        .upgrade()
+        .and_then(|workspace| workspace.read(cx).store.history_stats().ok());
+
     window.open_dialog(cx, move |dialog, window, cx| {
         let settings = settings.clone();
         let workspace = workspace.clone();
@@ -64,7 +73,7 @@ pub(crate) fn open(
             history_page(&settings),
             privacy_page(&workspace),
             updates_page(&settings, &updates),
-            storage_page(&workspace_root, &workspace, &settings),
+            storage_page(&workspace_root, &workspace, &settings, history_stats),
             about_page(),
         ];
 
@@ -206,6 +215,7 @@ fn storage_page(
     workspace_root: &Option<PathBuf>,
     workspace: &WeakEntity<Workspace>,
     settings: &Entity<Settings>,
+    history_stats: Option<HistoryStats>,
 ) -> SettingPage {
     let mut group =
         SettingGroup::new()
@@ -215,6 +225,9 @@ fn storage_page(
                 workspace.clone(),
                 workspace_root.clone(),
             ));
+    if let Some(stats) = history_stats {
+        group = group.item(history_stats_item(stats));
+    }
     group = group.item(debug_capture_item());
     if workspace_root.is_none() {
         group = group.item(enable_workspace_item(workspace.clone()));
@@ -1010,6 +1023,38 @@ fn storage_item(workspace_root: &Option<PathBuf>) -> SettingItem {
     ])
 }
 
+/// Read-only totals for the history this session reads and writes. A size is
+/// shown only when the backend can report one; an in-memory store says so
+/// instead of "0 B".
+fn history_stats_item(stats: HistoryStats) -> SettingItem {
+    SettingItem::render(move |_, _, cx| {
+        let palette = Palette::new(cx);
+        let metrics = Metrics::current(cx);
+        let size = match stats.database_bytes {
+            Some(bytes) => human_bytes(usize::try_from(bytes).unwrap_or(usize::MAX)),
+            None => "In memory".to_owned(),
+        };
+        let rows = [
+            ("History size".to_owned(), size),
+            ("Stored sends".to_owned(), stats.executions.to_string()),
+            (
+                "Largest response".to_owned(),
+                human_bytes(usize::try_from(stats.largest_response_bytes).unwrap_or(usize::MAX)),
+            ),
+        ];
+        v_flex()
+            .gap_3()
+            .children(
+                rows.iter()
+                    .map(|(label, value)| info_row(label, value.clone(), &palette, &metrics)),
+            )
+            .into_any_element()
+    })
+    .description("How much history is stored and how much it holds. These figures are read-only.")
+    .keywords([
+        "storage", "history", "size", "database", "sends", "response",
+    ])
+}
 /// Who this build says it is, and which OS surface picks each part up.
 ///
 /// Everything here comes from [`crate::branding`] — the same constants the

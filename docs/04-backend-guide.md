@@ -267,6 +267,18 @@ carries it, provided `#[serde(default)]` is set (see "Add a field to the model")
 On the app side the request is written into live widgets by
 `RequestPanel::adopt_request`, and the stored response is shown without sending.
 
+### How a history body is stored
+
+`executions.response` is the response's metadata as JSON; the body itself is in
+`executions.body`, a BLOB, with `body_codec` saying how to read it. `plain` is the
+raw bytes and `zstd` is a compressed body, chosen only when compression actually
+shrinks it, so a small or already-compressed body is never decompressed for
+nothing. An empty `body_codec` is a row from before this column: its body is
+still base64 in `response`, read once and never written that way again. When you
+touch either path, run the `sqlcipher` tests — the mixed-database case decodes
+both encodings from one file. `history_stats()` reads totals from the SQL
+(`COUNT(*)`, `MAX(size_bytes)`), never the bodies.
+
 ### Add a transport
 
 Implement `Transport::execute`. The one hard constraint is runtime isolation:

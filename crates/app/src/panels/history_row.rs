@@ -22,6 +22,9 @@ pub(crate) struct HistoryRow {
     pub status: u16,
     /// RFC 3339, as the store keeps it.
     pub at: SharedString,
+    /// The stored response body's length, when the backend knows it. A row
+    /// written before sizes were recorded stays `None` and shows no size.
+    pub size_bytes: Option<u64>,
 }
 
 impl HistoryRow {
@@ -32,6 +35,7 @@ impl HistoryRow {
             url: hit.url.clone().into(),
             status: hit.status,
             at: hit.at.clone().into(),
+            size_bytes: hit.size_bytes,
         }
     }
 }
@@ -78,16 +82,11 @@ pub(crate) fn row(
         .into_any_element()
 }
 
-/// The text block: `METHOD URL STATUS` above `TIMESTAMP · relative time`.
+/// The text block: `METHOD URL STATUS` above
+/// `TIMESTAMP · relative time · size`.
 fn details(row: &HistoryRow, palette: &Palette, metrics: &Metrics) -> AnyElement {
-    let when = when_label(&row.at);
-    let ago = relative_time(&row.at);
+    let when = when_line(&row.at, row.size_bytes);
     let mono_when = is_ascii(&row.at);
-    let when = if ago.is_empty() {
-        when
-    } else {
-        format!("{when} · {ago}")
-    };
 
     v_flex()
         .flex_1()
@@ -141,6 +140,24 @@ fn details(row: &HistoryRow, palette: &Palette, metrics: &Metrics) -> AnyElement
         .into_any_element()
 }
 
+/// The row's second line: the stamp, the relative age when it has one, and the
+/// stored size. An unknown size is omitted rather than shown as `0 B`, which
+/// would claim an empty body the row may not have.
+pub(crate) fn when_line(at: &str, size_bytes: Option<u64>) -> String {
+    let when = when_label(at);
+    let ago = relative_time(at);
+    let mut line = if ago.is_empty() {
+        when
+    } else {
+        format!("{when} · {ago}")
+    };
+    if let Some(size) = size_bytes {
+        let size = usize::try_from(size).unwrap_or(usize::MAX);
+        line.push_str(&format!(" · {}", crate::util::human_bytes(size)));
+    }
+    line
+}
+
 /// The absolute timestamp of a hit: `DD-MM-YYYY HH:MM:SS`.
 ///
 /// The store keeps RFC 3339, normally in UTC. A history row is read against the
@@ -165,7 +182,7 @@ fn is_ascii(at: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_ascii, row_height, when_label};
+    use super::{is_ascii, row_height, when_label, when_line};
     use crate::theme::Metrics;
 
     #[test]
@@ -191,6 +208,19 @@ mod tests {
     #[test]
     fn an_unparseable_stamp_does_not_panic() {
         assert_eq!(when_label(""), "—");
+    }
+
+    #[test]
+    fn the_second_line_names_the_stored_size() {
+        let line = when_line("2024-01-01T00:00:00Z", Some(1536));
+        assert!(line.ends_with(" · 1.5 KB"), "{line}");
+    }
+
+    #[test]
+    fn an_unknown_size_adds_nothing() {
+        let line = when_line("2024-01-01T00:00:00Z", None);
+        assert!(!line.contains("0 B"), "{line}");
+        assert!(!line.contains("KB"), "{line}");
     }
 
     #[test]

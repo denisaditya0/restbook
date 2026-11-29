@@ -20,8 +20,8 @@ use std::sync::Mutex;
 
 use restbook_core::store::{trim_target, Draft};
 use restbook_core::{
-    Collection, Environment, Error, HistoryEntry, HistoryFilter, HistoryHit, Kv, Origin, Result,
-    Store,
+    Collection, Environment, Error, HistoryEntry, HistoryFilter, HistoryHit, HistoryStats, Kv,
+    Origin, Result, Store,
 };
 
 /// In-process store. Loses everything on exit; useful in tests and previews.
@@ -75,6 +75,19 @@ impl Store for MemoryStore {
     fn get_history(&self, id: i64) -> Result<Option<HistoryEntry>> {
         let entries = self.entries.lock().map_err(poisoned)?;
         Ok(entries.iter().find(|entry| entry.id == id).cloned())
+    }
+
+    fn history_stats(&self) -> Result<HistoryStats> {
+        let entries = self.entries.lock().map_err(poisoned)?;
+        Ok(HistoryStats {
+            database_bytes: None,
+            executions: entries.len() as u64,
+            largest_response_bytes: entries
+                .iter()
+                .map(|entry| entry.response.body.len() as u64)
+                .max()
+                .unwrap_or(0),
+        })
     }
 
     fn history_for_origin(

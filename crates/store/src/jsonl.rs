@@ -12,8 +12,8 @@ use std::sync::Mutex;
 
 use restbook_core::store::{trim_target, Draft};
 use restbook_core::{
-    Collection, Environment, Error, HistoryEntry, HistoryFilter, HistoryHit, Kv, Origin, Result,
-    Store,
+    Collection, Environment, Error, HistoryEntry, HistoryFilter, HistoryHit, HistoryStats, Kv,
+    Origin, Result, Store,
 };
 use serde::{Deserialize, Serialize};
 
@@ -203,6 +203,19 @@ impl Store for JsonlStore {
 
     fn get_history(&self, id: i64) -> Result<Option<HistoryEntry>> {
         Ok(self.read_all()?.into_iter().find(|entry| entry.id == id))
+    }
+
+    fn history_stats(&self) -> Result<HistoryStats> {
+        let entries = self.read_all()?;
+        Ok(HistoryStats {
+            database_bytes: fs::metadata(&self.path).ok().map(|meta| meta.len()),
+            executions: entries.len() as u64,
+            largest_response_bytes: entries
+                .iter()
+                .map(|entry| entry.response.body.len() as u64)
+                .max()
+                .unwrap_or(0),
+        })
     }
 
     fn history_for_origin(

@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use restbook_core::secrets::{self, SecretSlot, REDACTED};
 use restbook_core::store::Draft;
 use restbook_core::{
-    Collection, Environment, Error, HistoryEntry, HistoryFilter, HistoryHit, Kv, Origin, Result,
-    Store,
+    Collection, Environment, Error, HistoryEntry, HistoryFilter, HistoryHit, HistoryStats, Kv,
+    Origin, Result, Store,
 };
 use serde::{Deserialize, Serialize};
 
@@ -245,6 +245,10 @@ impl Store for FolderStore {
 
     fn get_history(&self, id: i64) -> Result<Option<HistoryEntry>> {
         self.history.get_history(id)
+    }
+
+    fn history_stats(&self) -> Result<HistoryStats> {
+        self.history.history_stats()
     }
 
     fn trim_history(&self, keep: u32) -> Result<u64> {
