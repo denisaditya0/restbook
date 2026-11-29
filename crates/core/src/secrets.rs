@@ -1,8 +1,9 @@
 //! Which values are credentials, and what a file puts in their place.
 //!
 //! One definition, used by both the folder workspace and [`crate::import`]: a
-//! tracked workspace file redacts a secret because the value stays in
-//! `restbook.local.json`, an export because the file leaves the machine.
+//! tracked workspace file redacts a secret because the value is sealed in that
+//! file or kept in `restbook.local.json`, an export because the file leaves the
+//! machine.
 
 use crate::model::{Auth, Body, Collection, CollectionItem, Environment, Kv, RequestDef};
 

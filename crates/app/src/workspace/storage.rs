@@ -123,6 +123,9 @@ pub(crate) struct StoreChoice {
     /// How the history this session writes is protected. The window names it,
     /// because a plaintext fallback is otherwise only ever said on stderr.
     pub(crate) history: HistoryMode,
+    /// Secrets in the workspace that this machine's key could not open. Named so
+    /// Storage can report them; an empty list is the normal case.
+    pub(crate) warnings: Vec<String>,
 }
 
 /// How the history at rest is protected for this session.
@@ -196,6 +199,7 @@ pub(crate) fn open_store(state_dir: &Path) -> StoreChoice {
         match FolderStore::with_history(&root, history.store.clone()) {
             Ok(store) => {
                 let name = workspace_name(&root);
+                let warnings = store.local_warnings();
                 log::info!(
                     "workspace {} (collections and environments are files here; history is kept under {} and never in plain text)",
                     root.display(),
@@ -206,6 +210,7 @@ pub(crate) fn open_store(state_dir: &Path) -> StoreChoice {
                     name,
                     workspace_root: Some(root),
                     history: history.mode,
+                    warnings,
                 };
             }
             Err(error) => {
@@ -232,6 +237,7 @@ pub(crate) fn open_store(state_dir: &Path) -> StoreChoice {
         name: APP_NAME.to_owned(),
         workspace_root: None,
         history: history.mode,
+        warnings: Vec::new(),
     }
 }
 

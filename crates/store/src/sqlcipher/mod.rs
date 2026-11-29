@@ -10,7 +10,6 @@ use std::sync::Mutex;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use rand::RngCore;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +27,6 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
-const SERVICE: &str = "restbook";
 const ACCOUNT: &str = "master-key";
 
 pub struct SqlcipherStore {
@@ -156,38 +154,5 @@ fn db_error(error: rusqlite::Error) -> Error {
     Error::Store(error.to_string())
 }
 fn load_or_create_key() -> Result<[u8; 32]> {
-    let entry = keyring::Entry::new(SERVICE, ACCOUNT)
-        .map_err(|error| Error::Store(format!("keyring: {error}")))?;
-
-    match entry.get_password() {
-        Ok(encoded) => decode_key(&encoded),
-        Err(keyring::Error::NoEntry) => {
-            let mut key = [0u8; 32];
-            rand::thread_rng().fill_bytes(&mut key);
-            let encoded: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
-            entry
-                .set_password(&encoded)
-                .map_err(|error| Error::Store(format!("keyring: {error}")))?;
-            Ok(key)
-        }
-        Err(error) => Err(Error::Store(format!("keyring: {error}"))),
-    }
-}
-
-fn decode_key(encoded: &str) -> Result<[u8; 32]> {
-    let bytes = encoded.trim().as_bytes();
-    if bytes.len() != 64 {
-        return Err(Error::Store(
-            "stored master key has an unexpected length".to_owned(),
-        ));
-    }
-
-    let mut key = [0u8; 32];
-    for (index, byte) in key.iter_mut().enumerate() {
-        let pair = std::str::from_utf8(&bytes[index * 2..index * 2 + 2])
-            .map_err(|_| Error::Store("stored master key is not hex".to_owned()))?;
-        *byte = u8::from_str_radix(pair, 16)
-            .map_err(|_| Error::Store("stored master key is not hex".to_owned()))?;
-    }
-    Ok(key)
+    crate::keyring::load_or_create(ACCOUNT)
 }

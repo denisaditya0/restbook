@@ -5,6 +5,7 @@
 //! ticked, and the tick is deliberately not remembered: a remembered
 //! "include secrets" is a silent leak on the next export.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use gpui_kit::component::button::*;
@@ -341,7 +342,14 @@ impl Workspace {
             let outcome = cx
                 .background_spawn(async move {
                     let text = render(store.as_ref(), &state)?;
-                    std::fs::write(&path, text)
+                    // Report success only once the bytes are on the device, so a
+                    // crash or a full disk cannot leave a notice for a file that
+                    // is not there.
+                    let mut file = std::fs::File::create(&path)
+                        .map_err(|error| format!("Could not write {}: {error}", path.display()))?;
+                    file.write_all(text.as_bytes())
+                        .and_then(|()| file.flush())
+                        .and_then(|()| file.sync_all())
                         .map_err(|error| format!("Could not write {}: {error}", path.display()))?;
                     Ok::<PathBuf, String>(path)
                 })

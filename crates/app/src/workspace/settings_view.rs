@@ -43,6 +43,7 @@ pub(crate) fn open(
     workspace_root: Option<PathBuf>,
     workspace: WeakEntity<Workspace>,
     history_stats: Option<HistoryStats>,
+    workspace_warnings: Vec<String>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -62,13 +63,20 @@ pub(crate) fn open(
         let workspace_root = workspace_root.clone();
         let themes = themes.clone();
         let updates = updates.clone();
+        let workspace_warnings = workspace_warnings.clone();
 
         let pages = vec![
             general_page(&settings, &workspace, &themes),
             history_page(&settings),
             privacy_page(&workspace),
             updates_page(&settings, &updates),
-            storage_page(&workspace_root, &workspace, &settings, history_stats),
+            storage_page(
+                &workspace_root,
+                &workspace,
+                &settings,
+                history_stats,
+                &workspace_warnings,
+            ),
             about_page(),
         ];
 
@@ -211,6 +219,7 @@ fn storage_page(
     workspace: &WeakEntity<Workspace>,
     settings: &Entity<Settings>,
     history_stats: Option<HistoryStats>,
+    workspace_warnings: &[String],
 ) -> SettingPage {
     let mut group =
         SettingGroup::new()
@@ -220,6 +229,9 @@ fn storage_page(
                 workspace.clone(),
                 workspace_root.clone(),
             ));
+    if !workspace_warnings.is_empty() {
+        group = group.item(unreadable_secrets_item(workspace_warnings.to_vec()));
+    }
     if let Some(stats) = history_stats {
         group = group.item(history_stats_item(stats));
     }
@@ -1049,6 +1061,30 @@ fn history_stats_item(stats: HistoryStats) -> SettingItem {
     .keywords([
         "storage", "history", "size", "database", "sends", "response",
     ])
+}
+
+/// Workspace values this machine's key could not open. A save writes them back
+/// untouched, so this row says which ones are unreadable and that nothing was
+/// lost; opening the workspace with the key that wrote them clears it.
+fn unreadable_secrets_item(warnings: Vec<String>) -> SettingItem {
+    SettingItem::render(move |_, _, cx| {
+        let palette = Palette::new(cx);
+        v_flex()
+            .gap_3()
+            .children(warnings.iter().map(|warning| {
+                div()
+                    .text_xs()
+                    .text_color(palette.warning)
+                    .child(warning.clone())
+                    .into_any_element()
+            }))
+            .into_any_element()
+    })
+    .description(
+        "These workspace values could not be decrypted with this machine's key. They are \
+         left unchanged; open the workspace with the key that wrote them to read them.",
+    )
+    .keywords(["workspace", "secret", "encrypt", "decrypt", "key"])
 }
 /// Who this build says it is, and which OS surface picks each part up.
 ///
