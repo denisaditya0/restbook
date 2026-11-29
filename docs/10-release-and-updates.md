@@ -299,15 +299,18 @@ merged since the previous tag:
 The detail and kind come from the PR title. A conventional title splits —
 `fix(transport): strip credentials` becomes `Strip credentials (fix)`; a
 branch-shaped title (`Feat/environment chip titlebar`) splits at the slash; a
-title with neither is listed as `(change)`. Lines run in PR order. With no
-previous tag, or no merged PRs, the page falls back to the changelog entry.
+title with neither is listed as `(change)`. Lines run in PR order. Below that
+list the page repeats the changelog entry under `## Details`, so a reader sees
+what changed in the user's own words and not only PR titles. With no previous
+tag, or no merged PRs, the page is the changelog entry alone.
 
 The **manifest's `notes`** is the `## <version>` section of `CHANGELOG.md`, which
 is also what the update dialog and Settings › Updates show. It stays in the user's words rather than
-PR titles, because it is read inside the app and not on the releases page. A
-missing `CHANGELOG.md`, a missing section for the tag's version, or an empty one
-**fails the publish** rather than shipping an update with no description;
-`ci.yml` catches the missing section on the pull request instead.
+PR titles, because it is read inside the app; the release page's Details section
+is the same text. A missing `CHANGELOG.md`, a missing section for the tag's
+version, or an empty one **fails the publish** rather than shipping an update
+with no description; `ci.yml` catches the missing section on the pull request
+instead.
 
 `CHANGELOG.md`'s header holds the template every entry follows: one bullet per
 user-visible change, led by a bold sentence and followed by plain prose. A test
