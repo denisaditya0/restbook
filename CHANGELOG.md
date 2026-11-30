@@ -24,6 +24,25 @@ Contributors and pull requests are added to the release page by `release.yml`;
 do not write them here.
 -->
 
+## 0.3.2
+
+- **Secrets in a workspace are encrypted.** A workspace's real values, global
+  variables, and drafts are sealed on disk under a per-machine key, so a clone
+  without the key shows a placeholder instead of the credential; a value that
+  cannot be decrypted is reported rather than dropped.
+- **A clone can share a secret out of band.** With a workspace key set, a shared
+  value is encrypted inside the tracked file and still cannot be read without
+  that key.
+- **History retention asks before it deletes.** Sends past your count or age
+  limit are offered for removal and deleted only after you confirm; one switch
+  turns retention off, and nothing is trimmed on launch or on send.
+- **A huge response no longer bloats history.** Stored bodies are capped at
+  8 MiB and marked when cut, so one large reply cannot pin the store.
+- **History search finds text in responses.** A word that appears only in a
+  response body is now matched, not just URLs and names.
+- **Older sends are reachable with Load more.** History loads in pages from a
+  stable cursor, so paging stays put even when a new send arrives.
+
 ## 0.3.1
 
 - **Opening Settings no longer closes the window.** The history totals added in
