@@ -214,6 +214,13 @@ pub trait Store: Send + Sync + 'static {
     /// caller does not call this at all.
     fn trim_history_older_than(&self, cutoff: DateTime<Utc>) -> Result<u64>;
 
+    /// How many sends a retention pass would remove right now: those outside the
+    /// newest `keep`, and, when `cutoff` is set, those received before it. This
+    /// is a read-only forecast for a confirmation; the caller applies it with
+    /// [`Store::trim_history`] and [`Store::trim_history_older_than`] only after
+    /// the user agrees.
+    fn history_retention(&self, keep: u32, cutoff: Option<DateTime<Utc>>) -> Result<u64>;
+
     /// Remove one history entry by id, returning whether one was removed.
     /// Removing an id that is already gone is not an error: another window may
     /// have trimmed it between the search and the click.

@@ -279,6 +279,16 @@ impl Store for JsonlStore {
         Ok(removed as u64)
     }
 
+    fn history_retention(&self, keep: u32, cutoff: Option<DateTime<Utc>>) -> Result<u64> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| Error::Store("history lock poisoned".to_owned()))?;
+
+        let entries = self.read_all()?;
+        Ok(crate::retention_remove(&entries, keep, cutoff))
+    }
+
     fn delete_history(&self, id: i64) -> Result<bool> {
         let _guard = self
             .write_lock

@@ -452,6 +452,37 @@ fn retention_by_age_trims_executions_before_the_cutoff() {
 }
 
 #[test]
+fn retention_forecast_counts_executions_past_either_limit() {
+    let _guard = exclusive();
+    let dir = test_dir("restbook-sqlcipher-retention-forecast-test");
+    let store = open_test(dir.join("history.db")).unwrap();
+
+    let day_ms = 86_400_000_i64;
+    let now_ms = 1_700_000_000_000_i64;
+    for index in 0..12 {
+        let url = format!("https://example.com/item/{index}");
+        store
+            .append_history(&entry_named(
+                Method::Get,
+                &url,
+                "item",
+                now_ms + index * 1_000,
+            ))
+            .unwrap();
+    }
+
+    // Twelve sends, keep ten: two fall outside the newest ten.
+    assert_eq!(store.history_retention(10, None).unwrap(), 2);
+    assert_eq!(store.history_retention(100, None).unwrap(), 0);
+
+    // A cutoff after every send would remove them all by age.
+    let future = chrono::DateTime::from_timestamp_millis(now_ms + 10 * day_ms).unwrap();
+    assert_eq!(store.history_retention(100, Some(future)).unwrap(), 12);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn filters_narrow_the_index_and_the_scan_alike() {
     let _guard = exclusive();
     let dir = test_dir("restbook-sqlcipher-filter-test");

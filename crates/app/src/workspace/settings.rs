@@ -37,6 +37,10 @@ pub(crate) struct AppSettings {
     /// everything, which is the default so an upgrade never silently deletes a
     /// user's history. See [`NumberField::HistoryMaxAgeDays`].
     pub(crate) history_max_age_days: u32,
+    /// Whether the two limits above may remove old sends at all. Off means the
+    /// app never deletes history and the limits are ignored, so one switch turns
+    /// both off. Removal is still confirmed before it runs.
+    pub(crate) retention_enabled: bool,
     /// The metrics multiplier, `1.0` at rest. Persisted here rather than in the
     /// theme file so a theme stays a pure look.
     pub(crate) zoom: f32,
@@ -73,6 +77,7 @@ impl Default for AppSettings {
             history_limit: 50,
             history_max_entries: 1_000,
             history_max_age_days: 0,
+            retention_enabled: true,
             zoom: 1.0,
             appearance: crate::theme::Appearance::System,
             theme: None,
@@ -387,6 +392,9 @@ mod tests {
         // Age retention is off by default: an upgrade never silently deletes a
         // history a user still wanted.
         assert_eq!(settings.history_max_age_days, 0);
+        // Retention is on, but removal is always confirmed before it runs, so
+        // "on" never means "deleted without asking".
+        assert!(settings.retention_enabled);
         // A file written before the field existed still asks for checks.
         assert!(settings.check_updates);
         // An older file has no quit preference, so it must ask rather than

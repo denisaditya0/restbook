@@ -462,6 +462,14 @@ impl Store for FolderStore {
         self.history.trim_history_older_than(cutoff)
     }
 
+    fn history_retention(
+        &self,
+        keep: u32,
+        cutoff: Option<restbook_core::chrono::DateTime<restbook_core::chrono::Utc>>,
+    ) -> Result<u64> {
+        self.history.history_retention(keep, cutoff)
+    }
+
     fn delete_history(&self, id: i64) -> Result<bool> {
         self.history.delete_history(id)
     }

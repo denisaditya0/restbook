@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
@@ -21,7 +22,7 @@ use crate::document::Document;
 use crate::icons::{self, IconName};
 use crate::panels::history_row::{self, HistoryRow};
 use crate::theme::{Metrics, Palette};
-use crate::workspace::settings::Settings;
+use crate::workspace::settings::{AppSettings, Settings};
 
 use super::empty::{self, Action};
 
@@ -33,6 +34,10 @@ pub(crate) enum Event {
     Delete { id: i64 },
     /// The user asked to forget every send.
     ClearAll,
+    /// The user asked to review the sends a retention pass would remove. The
+    /// workspace owns the confirmation and the trim, so the pane only reports
+    /// the count.
+    ReviewRetention { remove: u64 },
 }
 
 /// One line for the interaction log. Exhaustive, so a new variant must name
@@ -43,6 +48,9 @@ impl Event {
             Event::Picked { id } => format!("event: history pick id={id}"),
             Event::Delete { id } => format!("event: history delete id={id}"),
             Event::ClearAll => "event: history clear all".to_owned(),
+            Event::ReviewRetention { remove } => {
+                format!("event: history review retention remove={remove}")
+            }
         }
     }
 }
@@ -108,6 +116,19 @@ const STATUS_CLASSES: [(Option<u16>, &str); 6] = [
     (Some(5), "5xx"),
 ];
 
+/// The limits a retention pass would apply now, or `None` when retention is
+/// off. The cutoff is resolved here so the store sees one instant.
+fn retention_limits(
+    settings: &AppSettings,
+) -> Option<(u32, Option<chrono::DateTime<chrono::Utc>>)> {
+    if !settings.retention_enabled {
+        return None;
+    }
+    let cutoff = (settings.history_max_age_days > 0)
+        .then(|| chrono::Utc::now() - chrono::Duration::days(settings.history_max_age_days as i64));
+    Some((settings.history_max_entries, cutoff))
+}
+
 pub(crate) struct HistoryPanel {
     palette: Palette,
     metrics: Metrics,
@@ -143,6 +164,10 @@ pub(crate) struct HistoryPanel {
     /// The row the user picked, kept highlighted so the list reads as a list
     /// of choices rather than a wall of rows.
     selected: Option<i64>,
+    /// How many sends a retention pass would remove right now, kept only so the
+    /// pane can offer the review. `0` when retention is off or nothing is past
+    /// the limits, which also hides the banner.
+    retention_remove: u64,
     focus_handle: FocusHandle,
 }
 
@@ -258,6 +283,9 @@ impl HistoryPanel {
             &HistoryFilter::default(),
             limit,
         );
+        let retention_remove = retention_limits(settings.read(cx).current())
+            .map(|(keep, cutoff)| store.history_retention(keep, cutoff).unwrap_or(0))
+            .unwrap_or(0);
         Self {
             palette: Palette::new(cx),
             metrics: Metrics::current(cx),
@@ -275,6 +303,7 @@ impl HistoryPanel {
             status_class: None,
             sent_within: SentWithin::Any,
             selected: None,
+            retention_remove,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -311,11 +340,12 @@ impl HistoryPanel {
         let filter = self.history_filter();
         let key = self.current_scope_key(cx);
         self.scope_key = key.clone();
+        let retention = retention_limits(self.settings.read(cx).current());
 
         cx.spawn(async move |this, cx| {
-            let (hits, error) = cx
+            let (hits, error, retention_remove) = cx
                 .background_spawn(async move {
-                    search(
+                    let (hits, error) = search(
                         store.as_ref(),
                         scope,
                         &key.0,
@@ -323,13 +353,18 @@ impl HistoryPanel {
                         &query,
                         &filter,
                         limit,
-                    )
+                    );
+                    let retention_remove = retention
+                        .map(|(keep, cutoff)| store.history_retention(keep, cutoff).unwrap_or(0))
+                        .unwrap_or(0);
+                    (hits, error, retention_remove)
                 })
                 .await;
             this.update(cx, |panel, cx| {
                 if panel.reload_epoch == epoch {
                     panel.hits = hits;
                     panel.error = error;
+                    panel.retention_remove = retention_remove;
                     cx.notify();
                 }
             })
@@ -516,6 +551,35 @@ impl HistoryPanel {
             .selected(active)
             .tooltip("Filter history")
             .dropdown_menu(menu)
+            .into_any_element()
+    }
+
+    /// The retention notice: shown only when a pass would remove sends, so an
+    /// untouched history stays quiet. It reports the count and hands the
+    /// decision to the workspace's confirmation dialog.
+    fn retention_banner(&self, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.retention_remove;
+        v_flex()
+            .flex_none()
+            .px(px(self.metrics.space_sm))
+            .pt(px(self.metrics.space_xs))
+            .gap(px(self.metrics.space_xs))
+            .child(
+                Alert::warning(
+                    "history-retention",
+                    format!("{count} sends are past your retention limit."),
+                )
+                .title("Retention"),
+            )
+            .child(
+                Button::new("history-retention-review")
+                    .label("Review")
+                    .compact()
+                    .outline()
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(Event::ReviewRetention { remove: count });
+                    })),
+            )
             .into_any_element()
     }
 
@@ -756,6 +820,9 @@ impl Render for HistoryPanel {
                             )),
                     ),
             )
+            .when(self.retention_remove > 0, |style| {
+                style.child(self.retention_banner(cx))
+            })
             .child(
                 // `uniform_list` scrolls itself, so this box only owns the
                 // pane's share of the height and the padding above the first

@@ -1097,6 +1097,14 @@ makes a folder into a workspace when the app is not already in one), and `About`
 the per-page search field, and the reset control; each page is composed from
 `SettingItem`s so a control is a row, not a new layout.
 
+Retention is never silent. `History` shows an on/off switch
+(`retention_enabled`) above the two limits; when it is on and a send is past
+them, the History pane draws an `Alert::warning` banner with a `Review` button.
+The pane emits `HistoryEvent::ReviewRetention { remove }` and the workspace
+raises an alert dialog: `Remove {n} sends` (danger) trims, `Keep everything`
+sets `retention_enabled` to false. Nothing trims on launch or on send — only the
+confirmed action does.
+
 ## Per-frame cost
 
 GPUI does no retained-mode caching. The element tree you return from `render` **is**

@@ -249,6 +249,9 @@ pub(crate) struct Workspace {
     /// confirmation dialog. Events carry no window, so the ask is parked here
     /// and consumed the same way `pending_save` and `pending_history` are.
     pending_delete: Option<PendingDelete>,
+    /// How many sends the History pane's review would remove, parked for render
+    /// to raise the confirmation dialog (events carry no window).
+    pending_retention: Option<u64>,
     /// A newer release the launch check found. The check runs in a task with no
     /// window, so the offer is parked here and raised by render, the same way
     /// `pending_save` and `pending_delete` are.
@@ -493,6 +496,7 @@ impl Workspace {
             snapshot_include_secrets: false,
             snapshot_compact: false,
             pending_delete: None,
+            pending_retention: None,
             pending_update: None,
             flushed: false,
             quit_remember: false,
@@ -529,6 +533,10 @@ impl Workspace {
                 }
                 HistoryEvent::ClearAll => {
                     this.pending_delete = Some(PendingDelete::AllHistory);
+                    cx.notify();
+                }
+                HistoryEvent::ReviewRetention { remove } => {
+                    this.pending_retention = Some(*remove);
                     cx.notify();
                 }
             }
@@ -813,6 +821,75 @@ impl Workspace {
         window.close_dialog(cx);
         self.pending_delete = Some(PendingDelete::AllHistory);
         cx.notify();
+    }
+
+    /// Confirm the retention pass the History pane offered. The dialog names the
+    /// count and the reason; the trim runs only on OK.
+    fn open_retention_dialog(&mut self, remove: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _window, _cx| {
+            let apply = workspace.clone();
+            let disable = workspace.clone();
+            alert
+                .title("Remove old history?")
+                .description(format!(
+                    "{remove} sends are past your retention limit. This cannot be undone."
+                ))
+                .confirm()
+                .ok_text(format!("Remove {remove} sends"))
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Keep everything")
+                .on_ok(move |_, _window, cx| {
+                    apply
+                        .update(cx, |workspace, cx| workspace.apply_retention(cx))
+                        .ok();
+                    true
+                })
+                .on_cancel(move |_, _window, cx| {
+                    disable
+                        .update(cx, |workspace, cx| workspace.disable_retention(cx))
+                        .ok();
+                    true
+                })
+        });
+    }
+
+    /// Apply the current retention limits, then refresh the pane and report the
+    /// real count (the trim can differ from the forecast by a row or two).
+    fn apply_retention(&mut self, cx: &mut Context<Self>) {
+        let (keep, cutoff) = {
+            let current = self.settings.read(cx).current();
+            let cutoff = (current.history_max_age_days > 0).then(|| {
+                chrono::Utc::now() - chrono::Duration::days(current.history_max_age_days as i64)
+            });
+            (current.history_max_entries, cutoff)
+        };
+        let mut removed = self.store.trim_history(keep).unwrap_or(0);
+        if let Some(cutoff) = cutoff {
+            removed += self.store.trim_history_older_than(cutoff).unwrap_or(0);
+        }
+        self.panes.history.update(cx, |panel, cx| panel.reload(cx));
+        self.flash(
+            chrome::FlashKind::Success,
+            format!("Removed {removed} sends."),
+            cx,
+        );
+    }
+
+    /// Turn retention off from the dialog's secondary choice: nothing older is
+    /// removed, and the notice clears.
+    fn disable_retention(&mut self, cx: &mut Context<Self>) {
+        self.settings.update(cx, |settings, cx| {
+            let mut next = settings.current().clone();
+            next.retention_enabled = false;
+            settings.update(next, cx);
+        });
+        self.panes.history.update(cx, |panel, cx| panel.reload(cx));
+        self.flash(
+            chrome::FlashKind::Success,
+            "Retention off. Nothing will be removed.",
+            cx,
+        );
     }
 
     /// Drop the shared cookie jar. This is the only reset short of restarting
@@ -1249,6 +1326,16 @@ impl Render for Workspace {
             window.defer(cx, move |window, cx| {
                 this.update(cx, |workspace, cx| {
                     workspace.open_delete_dialog(request, window, cx);
+                });
+            });
+        }
+
+        // The retention review: another window-level dialog, raised the same way.
+        if let Some(remove) = self.pending_retention.take() {
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |workspace, cx| {
+                    workspace.open_retention_dialog(remove, window, cx);
                 });
             });
         }
