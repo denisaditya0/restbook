@@ -67,7 +67,7 @@ pub(crate) fn open(
 
         let pages = vec![
             general_page(&settings, &workspace, &themes),
-            history_page(&settings),
+            history_page(&settings, cx),
             privacy_page(&workspace),
             updates_page(&settings, &updates),
             storage_page(
@@ -161,7 +161,11 @@ fn general_page(
 }
 
 /// History: the two numeric limits the sidebar and the store read.
-fn history_page(settings: &Entity<Settings>) -> SettingPage {
+fn history_page(settings: &Entity<Settings>, cx: &mut App) -> SettingPage {
+    // Read live so the limits grey out the moment the retention switch is
+    // turned off. The dialog builder re-runs every redraw, so this follows the
+    // toggle without a subscription of its own.
+    let enabled = settings.read(cx).current().retention_enabled;
     SettingPage::new("History")
         .icon(IconName::Clock)
         .description("How past sends are searched, and how many and how long are kept.")
@@ -187,8 +191,13 @@ fn history_page(settings: &Entity<Settings>) -> SettingPage {
                 .title("Limits")
                 .items(NumberField::ALL.into_iter().map(|field| {
                     let spec = field.spec();
-                    SettingItem::new(spec.label, numbered_field(settings, field))
-                        .description(spec.hint)
+                    let item = SettingItem::new(spec.label, numbered_field(settings, field));
+                    if enabled {
+                        item.description(spec.hint)
+                    } else {
+                        item.disabled(true)
+                            .description("Retention is off; this limit is ignored.")
+                    }
                 })),
         )
 }

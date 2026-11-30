@@ -1103,7 +1103,8 @@ them, the History pane draws an `Alert::warning` banner with a `Review` button.
 The pane emits `HistoryEvent::ReviewRetention { remove }` and the workspace
 raises an alert dialog: `Remove {n} sends` (danger) trims, `Keep everything`
 sets `retention_enabled` to false. Nothing trims on launch or on send — only the
-confirmed action does.
+confirmed action does. Turning the switch off greys out the two limit rows and
+says why, so an inert limit reads as inert rather than broken.
 
 ## Per-frame cost
 
