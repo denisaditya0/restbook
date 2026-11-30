@@ -22,6 +22,7 @@ pub mod sqlcipher;
 
 use std::sync::Mutex;
 
+use restbook_core::chrono::{DateTime, Utc};
 use restbook_core::store::{trim_target, Draft};
 use restbook_core::{
     Collection, Environment, Error, HistoryEntry, HistoryFilter, HistoryHit, HistoryStats, Kv,
@@ -117,6 +118,13 @@ impl Store for MemoryStore {
         let remove = entries.len() - trim_target(keep);
         entries.drain(..remove);
         Ok(remove as u64)
+    }
+
+    fn trim_history_older_than(&self, cutoff: DateTime<Utc>) -> Result<u64> {
+        let mut entries = self.entries.lock().map_err(poisoned)?;
+        let before = entries.len();
+        entries.retain(|entry| entry.response.received_at >= cutoff);
+        Ok((before - entries.len()) as u64)
     }
 
     fn delete_history(&self, id: i64) -> Result<bool> {
@@ -564,6 +572,30 @@ mod tests {
         // Already within the cap: nothing changes.
         assert_eq!(store.trim_history(100).unwrap(), 0);
         assert_eq!(store.len(), 9);
+    }
+
+    #[test]
+    fn retention_by_age_drops_only_the_old_sends() {
+        let store = MemoryStore::new();
+        store.append_history(&entry()).unwrap();
+
+        let mut old = entry();
+        old.url = "https://example.com/old".to_owned();
+        old.response.received_at = chrono::Utc::now() - chrono::Duration::days(30);
+        store.append_history(&old).unwrap();
+
+        // A seven-day window keeps the recent send and drops the month-old one.
+        let cutoff = chrono::Utc::now() - chrono::Duration::days(7);
+        assert_eq!(store.trim_history_older_than(cutoff).unwrap(), 1);
+
+        let hits = store
+            .search_history("", &HistoryFilter::default(), 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://example.com/things");
+
+        // Nothing older than the cutoff remains, so a second pass is a no-op.
+        assert_eq!(store.trim_history_older_than(cutoff).unwrap(), 0);
     }
 
     #[test]

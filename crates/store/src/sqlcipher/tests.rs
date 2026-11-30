@@ -405,6 +405,53 @@ fn trims_the_oldest_executions_and_rebuilds_the_index() {
 }
 
 #[test]
+fn retention_by_age_trims_executions_before_the_cutoff() {
+    let _guard = exclusive();
+    let dir = test_dir("restbook-sqlcipher-age-trim-test");
+    let store = open_test(dir.join("history.db")).unwrap();
+
+    let day_ms = 86_400_000_i64;
+    let now_ms = 1_700_000_000_000_i64;
+    store
+        .append_history(&entry_named(
+            Method::Get,
+            "https://example.com/old",
+            "old",
+            now_ms - 30 * day_ms,
+        ))
+        .unwrap();
+    store
+        .append_history(&entry_named(
+            Method::Get,
+            "https://example.com/new",
+            "new",
+            now_ms,
+        ))
+        .unwrap();
+
+    // A seven-day window keeps the send from today and drops the month-old one.
+    let cutoff = chrono::DateTime::from_timestamp_millis(now_ms - 7 * day_ms).unwrap();
+    assert_eq!(store.trim_history_older_than(cutoff).unwrap(), 1);
+
+    let urls: Vec<String> = store
+        .search_history("example.com", &HistoryFilter::default(), 100)
+        .unwrap()
+        .into_iter()
+        .map(|hit| hit.url)
+        .collect();
+    assert_eq!(urls, ["https://example.com/new"]);
+
+    // The contentless index was rebuilt with the rows, so it no longer answers
+    // for the trimmed execution.
+    assert!(store
+        .search_history("old", &HistoryFilter::default(), 100)
+        .unwrap()
+        .is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn filters_narrow_the_index_and_the_scan_alike() {
     let _guard = exclusive();
     let dir = test_dir("restbook-sqlcipher-filter-test");

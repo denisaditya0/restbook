@@ -4,6 +4,10 @@
 //! shell needs flows through [`RequestDef`] -> [`prepare`] -> [`Transport`] ->
 //! [`ResponseRecord`], with history persisted through [`Store`].
 
+// Re-exported so the store crates can name `DateTime<Utc>` in the `Store`
+// trait's retention method without each taking a direct `chrono` dependency.
+pub use chrono;
+
 pub mod error;
 pub mod generator;
 pub mod import;

@@ -10,6 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use restbook_core::chrono::{DateTime, Utc};
 use restbook_core::store::{trim_target, Draft};
 use restbook_core::{
     Collection, Environment, Error, HistoryEntry, HistoryFilter, HistoryHit, HistoryStats, Kv,
@@ -260,6 +261,22 @@ impl Store for JsonlStore {
         entries.drain(..remove);
         write_history(&self.path, &entries)?;
         Ok(remove as u64)
+    }
+
+    fn trim_history_older_than(&self, cutoff: DateTime<Utc>) -> Result<u64> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| Error::Store("history lock poisoned".to_owned()))?;
+
+        let mut entries = self.read_all()?;
+        let before = entries.len();
+        entries.retain(|entry| entry.response.received_at >= cutoff);
+        let removed = before - entries.len();
+        if removed > 0 {
+            write_history(&self.path, &entries)?;
+        }
+        Ok(removed as u64)
     }
 
     fn delete_history(&self, id: i64) -> Result<bool> {
