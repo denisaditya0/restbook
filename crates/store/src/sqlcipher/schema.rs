@@ -4,14 +4,17 @@ use rusqlite::{params, Connection};
 
 use super::*;
 
-const SETTING_FTS_BACKFILLED: &str = "fts_backfilled";
+const SETTING_FTS_SCHEMA: &str = "fts_schema_version";
+/// Bumped when the index shape changes. `2` adds the response-body column, so an
+/// older database is re-indexed once at open.
+const FTS_SCHEMA_VERSION: &str = "2";
 
 /// Contentless (`content=''`) so the index holds no second copy of the history,
 /// keyed by the execution id as its rowid; the trigram tokenizer provides the
 /// substring search. Created outside `SCHEMA` so a build without FTS5/trigram
 /// still opens the database, and only success marks the store indexed.
 pub(super) const CREATE_HISTORY_FTS: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS history_fts \
-     USING fts5(url, method, name, content='', tokenize='trigram');";
+     USING fts5(url, method, name, body, content='', tokenize='trigram');";
 
 /// Index for owner-scoped history. Not part of `SCHEMA`: an old database has
 /// neither origin column until the `ALTER`s in `open` add them, and the batch
@@ -155,29 +158,29 @@ impl SqlcipherStore {
     }
 }
 
-/// Creates `history_fts` when this build supports it and, in that case, fills it
-/// from the already-stored history exactly once. Returns whether the index is
-/// usable; any error means "no FTS", which the callers treat as a downgrade.
+/// Creates `history_fts` when this build supports it and reindexes an older
+/// database once. Returns whether the index is usable; any error means "no
+/// FTS", which the callers treat as a downgrade.
 fn ensure_history_fts(conn: &mut Connection) -> bool {
     if conn.execute_batch(CREATE_HISTORY_FTS).is_err() {
         return false;
     }
 
-    let backfilled = match conn.query_row(
-        "SELECT 1 FROM settings WHERE key = ?1",
-        params![SETTING_FTS_BACKFILLED],
-        |_| Ok(()),
+    let version = match conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        params![SETTING_FTS_SCHEMA],
+        |row| row.get::<_, String>(0),
     ) {
-        Ok(()) => true,
-        Err(rusqlite::Error::QueryReturnedNoRows) => false,
+        Ok(value) => value,
+        Err(rusqlite::Error::QueryReturnedNoRows) => String::new(),
         Err(_) => return false,
     };
 
-    // The marker is the source of truth: present means the index was built from
-    // this database before (rows written since then were indexed on insert).
-    // Absent means every execution needs indexing, including databases that
-    // predate the index. The empty table `CREATE` just made is fine to rebuild.
-    if backfilled {
+    // The marker names the index shape this database was built at. A missing or
+    // older value means every execution needs (re)indexing, including databases
+    // that predate the body column. Rows written after the rebuild are indexed
+    // on insert, so the marker stays current.
+    if version == FTS_SCHEMA_VERSION {
         return true;
     }
 
@@ -187,30 +190,14 @@ fn ensure_history_fts(conn: &mut Connection) -> bool {
 fn backfill_history_fts(conn: &mut Connection) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     // A contentless FTS5 table cannot `DELETE` from or `rebuild`, so a fresh
-    // backfill is a drop and re-create. Inside the transaction a partially
-    // written index is never visible, and the marker commits with the rows.
-    rebuild_history_fts(&tx)?;
+    // backfill is a drop and re-create, decoding each stored body to index its
+    // text. Inside the transaction a partial index is never visible, and the
+    // marker commits with the rows.
+    super::history::rebuild_history_fts(&tx)?;
     tx.execute(
-        "INSERT INTO settings (key, value) VALUES (?1, '1')
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![SETTING_FTS_BACKFILLED],
+        params![SETTING_FTS_SCHEMA, FTS_SCHEMA_VERSION],
     )?;
     tx.commit()
-}
-
-/// Rebuild the contentless `history_fts` from the executions still in the table.
-/// It cannot `DELETE` individual rows, so every mutation that removes history —
-/// retention, a single-send delete, a clear — drops and re-creates it inside the
-/// caller's transaction so the index can never outlive its rows.
-pub(super) fn rebuild_history_fts(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
-    tx.execute_batch("DROP TABLE IF EXISTS history_fts;")?;
-    tx.execute_batch(CREATE_HISTORY_FTS)?;
-    tx.execute(
-        "INSERT INTO history_fts(rowid, url, method, name)
-         SELECT e.id, r.url, r.method, r.name
-         FROM executions e
-         JOIN requests r ON r.id = e.request_id",
-        [],
-    )?;
-    Ok(())
 }

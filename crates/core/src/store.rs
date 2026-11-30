@@ -152,6 +152,11 @@ pub fn trim_target(keep: u32) -> usize {
 /// response cannot pin the store while a normal API payload is kept whole.
 pub const MAX_STORED_BODY_BYTES: usize = 8 * 1024 * 1024;
 
+/// The most body text a history search covers. A larger body is indexed only to
+/// this prefix, so the FTS trigram index (or the in-memory scan) stays bounded
+/// even when a stored body is up to [`MAX_STORED_BODY_BYTES`].
+pub const MAX_INDEXED_BODY_BYTES: usize = 64 * 1024;
+
 /// A copy of `entry` with its memory body capped at [`MAX_STORED_BODY_BYTES`]
 /// and the flag raised when anything was cut. A body within the cap is returned
 /// unchanged. Streaming (`File`) bodies are left alone; they already live on
