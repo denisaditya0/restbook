@@ -538,6 +538,51 @@ fn search_matches_text_in_the_response_body() {
 }
 
 #[test]
+fn pages_continue_after_the_last_row_and_ignore_a_later_write() {
+    let _guard = exclusive();
+    let dir = test_dir("restbook-sqlcipher-pagination-test");
+    let store = open_test(dir.join("history.db")).unwrap();
+
+    let base = 1_700_000_000_000_i64;
+    for index in 0..5 {
+        let url = format!("https://example.com/p{index}");
+        store
+            .append_history(&entry_named(Method::Get, &url, "p", base + index * 1_000))
+            .unwrap();
+    }
+
+    let first = store
+        .search_history_page("example.com", &HistoryFilter::default(), 2, None)
+        .unwrap();
+    assert_eq!(first.len(), 2);
+    let cursor = HistoryCursor {
+        at_millis: chrono::DateTime::parse_from_rfc3339(&first[1].at)
+            .unwrap()
+            .timestamp_millis(),
+        id: first[1].id,
+    };
+
+    // A send that lands between pages must not shift the second page, which is
+    // the point of a keyset cursor over an offset.
+    store
+        .append_history(&entry_named(
+            Method::Get,
+            "https://example.com/new",
+            "new",
+            base + 10_000,
+        ))
+        .unwrap();
+
+    let second = store
+        .search_history_page("example.com", &HistoryFilter::default(), 2, Some(cursor))
+        .unwrap();
+    assert_eq!(second.len(), 2);
+    assert!(second.iter().all(|hit| hit.id < first[1].id));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn filters_narrow_the_index_and_the_scan_alike() {
     let _guard = exclusive();
     let dir = test_dir("restbook-sqlcipher-filter-test");

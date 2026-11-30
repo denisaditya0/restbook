@@ -25,8 +25,8 @@ use std::sync::Mutex;
 use restbook_core::chrono::{DateTime, Utc};
 use restbook_core::store::{cap_entry_body, trim_target, Draft};
 use restbook_core::{
-    Collection, Environment, Error, HistoryEntry, HistoryFilter, HistoryHit, HistoryStats, Kv,
-    Origin, Result, Store,
+    Collection, Environment, Error, HistoryCursor, HistoryEntry, HistoryFilter, HistoryHit,
+    HistoryStats, Kv, Origin, Result, Store,
 };
 
 /// In-process store. Loses everything on exit; useful in tests and previews.
@@ -67,14 +67,15 @@ impl Store for MemoryStore {
         Ok(id)
     }
 
-    fn search_history(
+    fn search_history_page(
         &self,
         query: &str,
         filter: &HistoryFilter,
         limit: u32,
+        after: Option<HistoryCursor>,
     ) -> Result<Vec<HistoryHit>> {
         let entries = self.entries.lock().map_err(poisoned)?;
-        Ok(matching(&entries, query, filter, limit))
+        Ok(matching(&entries, query, filter, limit, after))
     }
 
     fn get_history(&self, id: i64) -> Result<Option<HistoryEntry>> {
@@ -325,6 +326,7 @@ pub(crate) fn matching(
     query: &str,
     filter: &HistoryFilter,
     limit: u32,
+    after: Option<HistoryCursor>,
 ) -> Vec<HistoryHit> {
     let needle = query.trim().to_ascii_lowercase();
     entries
@@ -341,11 +343,19 @@ pub(crate) fn matching(
                     .to_ascii_lowercase()
                     .contains(&needle)
                 || body_matches(entry, &needle))
+                && after.is_none_or(|cursor| older_than(entry, cursor))
                 && filter.matches_entry(entry)
         })
         .take(limit as usize)
         .map(HistoryEntry::hit)
         .collect()
+}
+
+/// Whether `entry` sorts strictly after `cursor` under the `received_at DESC,
+/// id DESC` order, which is the next page's predicate.
+fn older_than(entry: &HistoryEntry, cursor: HistoryCursor) -> bool {
+    let at = entry.response.received_at.timestamp_millis();
+    at < cursor.at_millis || (at == cursor.at_millis && entry.id < cursor.id)
 }
 
 #[cfg(test)]
@@ -611,6 +621,35 @@ mod tests {
             .search_history("gibberish", &HistoryFilter::default(), 10)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn pages_continue_after_the_last_row_without_overlap() {
+        let store = MemoryStore::new();
+        let base = chrono::Utc::now();
+        for index in 0..5 {
+            let mut entry = entry();
+            entry.response.received_at = base + chrono::Duration::milliseconds(index);
+            store.append_history(&entry).unwrap();
+        }
+
+        let first = store
+            .search_history_page("", &HistoryFilter::default(), 2, None)
+            .unwrap();
+        assert_eq!(first.len(), 2);
+
+        let cursor = HistoryCursor {
+            at_millis: chrono::DateTime::parse_from_rfc3339(&first[1].at)
+                .unwrap()
+                .timestamp_millis(),
+            id: first[1].id,
+        };
+        let second = store
+            .search_history_page("", &HistoryFilter::default(), 2, Some(cursor))
+            .unwrap();
+        assert_eq!(second.len(), 2);
+        // The second page is strictly older, so the pages never overlap.
+        assert!(second.iter().all(|hit| hit.id < first[1].id));
     }
 
     #[test]

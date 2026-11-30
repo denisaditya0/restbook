@@ -434,13 +434,15 @@ impl Store for FolderStore {
         self.history.append_history(entry)
     }
 
-    fn search_history(
+    fn search_history_page(
         &self,
         query: &str,
         filter: &HistoryFilter,
         limit: u32,
+        after: Option<restbook_core::HistoryCursor>,
     ) -> Result<Vec<HistoryHit>> {
-        self.history.search_history(query, filter, limit)
+        self.history
+            .search_history_page(query, filter, limit, after)
     }
 
     fn get_history(&self, id: i64) -> Result<Option<HistoryEntry>> {

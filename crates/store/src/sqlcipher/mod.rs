@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use restbook_core::store::{trim_target, Draft};
 use restbook_core::{
-    Body, Collection, Environment, Error, HistoryEntry, HistoryFilter, HistoryHit, HistoryStats,
-    Kv, Method, Origin, RedirectHop, RequestDef, ResponseRecord, Result, Store,
+    Body, Collection, Environment, Error, HistoryCursor, HistoryEntry, HistoryFilter, HistoryHit,
+    HistoryStats, Kv, Method, Origin, RedirectHop, RequestDef, ResponseRecord, Result, Store,
 };
 
 mod collections;
@@ -48,13 +48,14 @@ impl Store for SqlcipherStore {
         history::append_history(self, entry)
     }
 
-    fn search_history(
+    fn search_history_page(
         &self,
         query: &str,
         filter: &HistoryFilter,
         limit: u32,
+        after: Option<HistoryCursor>,
     ) -> Result<Vec<HistoryHit>> {
-        history::search_history(self, query, filter, limit)
+        history::search_history_page(self, query, filter, limit, after)
     }
 
     fn get_history(&self, id: i64) -> Result<Option<HistoryEntry>> {

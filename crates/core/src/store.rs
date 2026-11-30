@@ -86,6 +86,17 @@ pub struct HistoryStats {
     pub largest_response_bytes: u64,
 }
 
+/// The last row of a page, so the next page continues strictly after it. Rows
+/// are ordered `received_at DESC, id DESC`, so a page's cursor is its oldest
+/// hit and the next page is everything older than that pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryCursor {
+    /// Unix milliseconds of the last returned send.
+    pub at_millis: i64,
+    /// The last returned send's id, which breaks ties on equal timestamps.
+    pub id: i64,
+}
+
 /// The narrowing a history search applies before its row limit.
 ///
 /// Every field defaults to empty, so `HistoryFilter::default()` is unfiltered.
@@ -192,12 +203,27 @@ pub trait Store: Send + Sync + 'static {
     /// Empty query means "most recent". The filter narrows the result before
     /// `limit`, so a page of a filtered search is not cut short by rows it would
     /// have discarded.
+    /// One page of history, newest first, starting strictly after `after` when
+    /// it is given. The caller passes the last hit's `(at, id)` back as the
+    /// cursor to continue, so a page stays stable across an intervening write.
+    fn search_history_page(
+        &self,
+        query: &str,
+        filter: &HistoryFilter,
+        limit: u32,
+        after: Option<HistoryCursor>,
+    ) -> Result<Vec<HistoryHit>>;
+
+    /// The first page: [`Self::search_history_page`] with no cursor. Kept so a
+    /// caller that only wants the top rows names no cursor.
     fn search_history(
         &self,
         query: &str,
         filter: &HistoryFilter,
         limit: u32,
-    ) -> Result<Vec<HistoryHit>>;
+    ) -> Result<Vec<HistoryHit>> {
+        self.search_history_page(query, filter, limit, None)
+    }
 
     /// History owned by one saved request or draft, newest first.
     ///

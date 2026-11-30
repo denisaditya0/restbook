@@ -13,8 +13,8 @@ use std::sync::Mutex;
 use restbook_core::chrono::{DateTime, Utc};
 use restbook_core::store::{cap_entry_body, trim_target, Draft};
 use restbook_core::{
-    Collection, Environment, Error, HistoryEntry, HistoryFilter, HistoryHit, HistoryStats, Kv,
-    Origin, Result, Store,
+    Collection, Environment, Error, HistoryCursor, HistoryEntry, HistoryFilter, HistoryHit,
+    HistoryStats, Kv, Origin, Result, Store,
 };
 use serde::{Deserialize, Serialize};
 
@@ -193,13 +193,20 @@ impl Store for JsonlStore {
         Ok(next_id)
     }
 
-    fn search_history(
+    fn search_history_page(
         &self,
         query: &str,
         filter: &HistoryFilter,
         limit: u32,
+        after: Option<HistoryCursor>,
     ) -> Result<Vec<HistoryHit>> {
-        Ok(crate::matching(&self.read_all()?, query, filter, limit))
+        Ok(crate::matching(
+            &self.read_all()?,
+            query,
+            filter,
+            limit,
+            after,
+        ))
     }
 
     fn get_history(&self, id: i64) -> Result<Option<HistoryEntry>> {
