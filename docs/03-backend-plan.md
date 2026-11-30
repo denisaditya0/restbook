@@ -44,7 +44,7 @@ planned; the dev-only ones never reach a release build.
 | `bytes` | `Bytes`-backed request and response bodies, zero-copy chunks | B18 |
 | `encoding_rs` + `mime` | decode a `text/*` body by its `charset=`, not `from_utf8_lossy` | unassigned (response pane) |
 | `serde_path_to_error` | an import error names `resources[2].request.url`, not serde's bare type | 0.2.7 |
-| `secrecy` + `zeroize` | secret values redacted in `Debug` and zeroed on drop | 0.3.2 |
+| `chacha20poly1305` + `base64` | an XChaCha20-Poly1305 envelope for `restbook.local.json` and for one shared value, text-encoded so it survives JSON | 0.3.2 |
 | `notify` | workspace file watch | B24 |
 | `insta`, `proptest`, `tempfile` (dev) | import snapshots, curl-tokenizer properties, real temp dirs | test only |
 
@@ -193,7 +193,7 @@ api/
   .gitignore                    written once, never overwritten
   collections/<slug>/collection.json   tracked: folders, requests
   environments/<slug>.json            tracked: non-secret vars
-  restbook.local.json           gitignored: active env, globals, drafts
+  restbook.local.json           gitignored, encrypted: active env, globals, drafts
   .restbook/history.db          gitignored, encrypted: every send with its body
   .restbook/history.db-wal      gitignored: SQLCipher's encrypted journal
 ```
@@ -211,18 +211,32 @@ A value that must not be shared is written out as `<restbook:redacted>` in the
 tracked file and kept in `restbook.local.json` (which the generated `.gitignore`
 excludes), then spliced back in when the workspace is read on the same machine.
 `Kv` already carries the `secret: bool` that drives this, and the environment
-editor exposes it as a checkbox with a reveal toggle. Today that covers two
-carriers:
+editor exposes it as a checkbox with a reveal toggle. This covers environment
+variables and request auth (a literal basic password, bearer token, or API key);
+`core::secrets` also visits request headers, params, and form rows even though
+the editor cannot mark those `secret` yet.
 
-- **Environment variables** — a row marked `secret` is redacted in
-  `environments/<slug>.json` and restored on read.
-- **Request auth** — a literal basic password, bearer token, or API key value in
-  a saved request is redacted in `collection.json`, so the file still shows *that*
-  a request is authenticated and *how*, without shipping the credential.
+`restbook.local.json` is not a plaintext file. Every value in it — the values
+behind placeholders, the global variables, and the drafts — is sealed with
+XChaCha20-Poly1305 under a per-machine key from the OS keyring, and the associated
+data names the slot (for example `req:<collection>:auth`), so a ciphertext moved
+to another row does not open. A build without SQLCipher has no credential store,
+so it writes the file in the clear and says so on stderr; that is the fallback,
+not the intended mode.
 
-A whole-string `{{variable}}` is left alone in both: it is already indirection,
-and putting the value in a local variable is the intended way to share a request
-that needs a token.
+A value the current key cannot open is reported by `FolderStore::local_warnings`
+and written back verbatim. A machine that lacks the key must not erase a value
+another machine can still read, so it is named rather than replaced.
+
+For a teammate who needs a value from a clone, `RESTBOOK_WORKSPACE_KEY` supplies
+a second, out-of-band 32-byte key (hex or base64). With it the credential is
+sealed *in* the tracked file instead of being moved to the local file, so a clone
+with the key resolves it and a clone without the key shows the ciphertext and
+reports it. The key is never read from the repository.
+
+A whole-string `{{variable}}` is left alone in both cases: it is already
+indirection, and putting the value in a local variable is the intended way to
+share a request that needs a token.
 
 The store is wired in: opening a workspace switches the app onto it, and the
 status bar names the workspace so the mode is never a mystery. One gap remains —

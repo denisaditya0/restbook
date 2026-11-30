@@ -538,7 +538,7 @@ fixes the clock and the seed.
 ## Where data goes
 
 `storage.rs::open_store` is the single decision point, and it returns a
-`StoreChoice { store, name, workspace_root, history }`:
+`StoreChoice { store, name, workspace_root, history, warnings }`:
 
 - A **workspace** — a directory with a `restbook.json` marker — wins. It is
   located by `RESTBOOK_WORKSPACE` (explicit, must be marked) or by walking up
@@ -568,6 +568,12 @@ always answer "where did my data go" and "who can read it":
 The protection chip's tooltip names the reason, because the bar is one line and
 a warning glyph alone would rely on color to be read. `HistoryMode` in
 `storage.rs` is what the chip matches on; it is decided once, with the store.
+
+A workspace can also hold values this machine's key cannot open (a tracked
+secret sealed with someone else's workspace key, or a local value written under
+a keyring key that is gone). Those are never overwritten, so instead of a status
+chip they appear in **Settings › Storage** as a read-only list named by
+`StoreChoice::warnings`; supply the key on the next launch and the list clears.
 
 `layout.json` always lives in the data directory, even in workspace mode: it is
 a UI preference, not something to commit.

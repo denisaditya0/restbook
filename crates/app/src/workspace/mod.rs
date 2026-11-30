@@ -124,6 +124,8 @@ pub(crate) struct Workspace {
     workspace_root: Option<PathBuf>,
     /// How the history this session writes is protected, for the status bar.
     history: storage::HistoryMode,
+    /// Workspace secrets this machine's key could not open, for Settings.
+    workspace_warnings: Vec<String>,
     /// The request, and the outcome of sending it, for the active tab. Each open
     /// tab owns one of these so a response lands in the tab that asked for it;
     /// the panes observe only this one.
@@ -374,6 +376,7 @@ impl Workspace {
             name: workspace_name,
             workspace_root,
             history,
+            warnings: workspace_warnings,
         } = storage::open_store(&state_dir);
         let transport =
             Arc::new(ReqwestTransport::new().expect("failed to start the restbook http runtime"));
@@ -449,6 +452,7 @@ impl Workspace {
             workspace_name,
             workspace_root,
             history,
+            workspace_warnings,
             document,
             documents,
             empty_document,
@@ -797,6 +801,7 @@ impl Workspace {
             self.workspace_root.clone(),
             cx.entity().downgrade(),
             history_stats,
+            self.workspace_warnings.clone(),
             window,
             cx,
         );

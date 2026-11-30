@@ -5,7 +5,7 @@
 //! Saves are VCS-stable: keys are sorted, secrets become placeholders (real
 //! values stay local), and every write is temp-file plus rename.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,7 @@ use restbook_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::crypto::{self, Cipher};
 use crate::MemoryStore;
 
 /// The marker file at a workspace root. Its presence is what makes a directory
@@ -57,26 +58,50 @@ const FORMAT_VERSION: u32 = 1;
 
 /// The gitignored half of a workspace: things that are true for *this* machine
 /// or *this* person, not for everyone who clones it.
-#[derive(Debug, Default, Serialize, Deserialize)]
+///
+/// Every value in it is sensitive, so it is sealed on disk under the machine
+/// key. This type is the decrypted, in-memory view; [`LocalFile`] is the wire
+/// shape. A value the current key cannot open stays sealed here rather than
+/// being replaced by an empty one.
+#[derive(Debug, Default)]
 struct Local {
-    #[serde(default)]
     active_environment: Option<String>,
-    /// Workspace-global variables. Kept local because a global is usually a
-    /// token or a host, and either way it is the one scope with no name to
-    /// hint that it is safe to share.
-    #[serde(default)]
     globals: Vec<Kv>,
-    /// Unsaved requests. Local for the same reason as globals: a draft may
-    /// hold a token the user pasted in and has not decided to save yet.
-    #[serde(default)]
     drafts: Vec<Draft>,
-    /// The values behind secrets that appear in tracked files: a tracked file
-    /// keeps the row (so `{{TOKEN}}` still resolves and the shape is diffable)
-    /// but writes a placeholder in place of the value, and the real value lives
-    /// here and is spliced back in when the file is read. Keys are
-    /// `"<kind>:<owner>:<row>"`, e.g. `env:dev:TOKEN`. See `secret_key`.
-    #[serde(default)]
+    /// Values behind secrets in tracked files: a tracked file keeps the row (so
+    /// `{{TOKEN}}` still resolves and the shape is diffable) but writes a
+    /// placeholder, and the real value lives here and is spliced back in when
+    /// the file is read. Keys are `"<kind>:<owner>:<row>"`, e.g.
+    /// `env:dev:TOKEN`. See `secret_key`.
     secrets: BTreeMap<String, String>,
+    /// Secret rows that could not be opened with the current key. Their
+    /// ciphertext is written back unchanged, so a save cannot destroy a value
+    /// another machine can still read.
+    sealed_secrets: BTreeMap<String, String>,
+    /// Global rows whose value is a ciphertext this key cannot open. The value
+    /// stays in `globals` as an envelope and is not re-sealed on write.
+    sealed_globals: BTreeSet<String>,
+    /// The drafts blob as read, kept when it cannot be opened.
+    drafts_enc: Option<String>,
+    drafts_locked: bool,
+}
+
+/// The JSON shape of `restbook.local.json`. The plaintext fields are what an
+/// older build wrote and what a build without a key still writes; a sealed
+/// field is what this build writes, and the two are never written together for
+/// the same value.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct LocalFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_environment: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    globals: Vec<Kv>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    drafts: Vec<Draft>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    secrets: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drafts_enc: Option<String>,
 }
 
 impl Local {
@@ -85,6 +110,122 @@ impl Local {
     /// already decide which one wins and reordering must not change that.
     fn normalize(&mut self) {
         self.globals.sort_by(|a, b| a.key.cmp(&b.key));
+    }
+
+    /// Decode the on-disk file. Values that are not envelopes are from a build
+    /// before this one and are taken as plain text; they are sealed again on the
+    /// next write. Every value that cannot be opened is named in the returned
+    /// warnings and kept verbatim.
+    fn open(file: LocalFile, cipher: Option<&Cipher>) -> (Self, Vec<String>) {
+        let mut warnings = Vec::new();
+        let mut local = Local {
+            active_environment: file.active_environment,
+            ..Self::default()
+        };
+
+        for (key, value) in file.secrets {
+            if value.is_empty() || !crypto::is_envelope(&value) {
+                local.secrets.insert(key, value);
+                continue;
+            }
+            match cipher.and_then(|cipher| cipher.open(&value, &crypto::local_secret_aad(&key))) {
+                Some(plain) => {
+                    local.secrets.insert(key, plain);
+                }
+                None => {
+                    warnings.push(format!("local secret `{key}` could not be decrypted"));
+                    local.sealed_secrets.insert(key, value);
+                }
+            }
+        }
+
+        for mut kv in file.globals {
+            if crypto::is_envelope(&kv.value) {
+                match cipher
+                    .and_then(|cipher| cipher.open(&kv.value, &crypto::local_global_aad(&kv.key)))
+                {
+                    Some(plain) => kv.value = plain,
+                    None => {
+                        warnings.push(format!(
+                            "local variable `{}` could not be decrypted",
+                            kv.key
+                        ));
+                        local.sealed_globals.insert(kv.key.clone());
+                    }
+                }
+            }
+            local.globals.push(kv);
+        }
+
+        match file.drafts_enc {
+            Some(envelope) => match cipher
+                .and_then(|cipher| cipher.open(&envelope, crypto::LOCAL_DRAFTS_AAD))
+                .and_then(|json| serde_json::from_str::<Vec<Draft>>(&json).ok())
+            {
+                Some(drafts) => local.drafts = drafts,
+                None => {
+                    warnings.push("local drafts could not be decrypted".to_owned());
+                    local.drafts_enc = Some(envelope);
+                    local.drafts_locked = true;
+                }
+            },
+            None => local.drafts = file.drafts,
+        }
+
+        (local, warnings)
+    }
+
+    /// Encode for disk. With a key, every value is sealed and drafts are one
+    /// sealed blob; without one, values are written in the clear because there
+    /// is nowhere else to put them, and the caller reports that.
+    fn to_file(&self, cipher: Option<&Cipher>) -> Result<LocalFile> {
+        let mut file = LocalFile {
+            active_environment: self.active_environment.clone(),
+            ..LocalFile::default()
+        };
+
+        for (key, value) in &self.secrets {
+            let stored = match cipher {
+                Some(cipher) if !value.is_empty() => {
+                    cipher.seal(value, &crypto::local_secret_aad(key))?
+                }
+                _ => value.clone(),
+            };
+            file.secrets.insert(key.clone(), stored);
+        }
+        for (key, value) in &self.sealed_secrets {
+            file.secrets.insert(key.clone(), value.clone());
+        }
+
+        for kv in &self.globals {
+            let mut row = kv.clone();
+            if let Some(cipher) = cipher {
+                if !row.value.is_empty() && !self.sealed_globals.contains(&row.key) {
+                    row.value = cipher.seal(&row.value, &crypto::local_global_aad(&row.key))?;
+                }
+            }
+            file.globals.push(row);
+        }
+
+        if self.drafts_locked {
+            file.drafts_enc = self.drafts_enc.clone();
+        } else if let Some(cipher) = cipher {
+            let json = serde_json::to_string(&self.drafts)?;
+            file.drafts_enc = Some(cipher.seal(&json, crypto::LOCAL_DRAFTS_AAD)?);
+        } else {
+            file.drafts = self.drafts.clone();
+        }
+
+        Ok(file)
+    }
+
+    /// Whether anything in this file would be readable if written without a key.
+    fn holds_sensitive_values(&self) -> bool {
+        self.secrets.values().any(|value| !value.is_empty())
+            || !self.sealed_secrets.is_empty()
+            || self.globals.iter().any(|kv| !kv.value.is_empty())
+            || !self.drafts.is_empty()
+            || self.drafts_locked
     }
 }
 
@@ -97,6 +238,16 @@ pub struct FolderStore {
     /// chooses the store (see [`FolderStore::with_history`]); the workspace
     /// only forwards to it.
     history: Arc<dyn Store>,
+    /// Seals the values kept in `restbook.local.json`. `None` only when this
+    /// build or this machine has no key; the file then stays plain text and the
+    /// reason is reported.
+    local_cipher: Option<Cipher>,
+    /// Seals a tracked secret *in* the tracked file, so a teammate given the key
+    /// out of band can read it and a clone without it cannot. `None` keeps the
+    /// original behaviour: the value moves to `restbook.local.json`.
+    workspace_cipher: Option<Cipher>,
+    /// What could not be opened at load time, for the caller to surface.
+    warnings: Mutex<Vec<String>>,
     /// Serializes the read-modify-write of `restbook.local.json`.
     local_lock: Mutex<()>,
 }
@@ -112,7 +263,20 @@ impl FolderStore {
     }
 
     /// Open (or create) a workspace at `root`, serving history from `history`.
+    /// The local-state key comes from the OS keyring when this build can reach
+    /// it, and the shared-value key (if any) from `RESTBOOK_WORKSPACE_KEY`.
     pub fn with_history(root: impl AsRef<Path>, history: Arc<dyn Store>) -> Result<Self> {
+        Self::with_keys(root, history, default_local_key(), workspace_key())
+    }
+
+    /// Open with explicit keys. The tests and the app's test harness use this so
+    /// a run does not depend on a machine's credential store.
+    pub fn with_keys(
+        root: impl AsRef<Path>,
+        history: Arc<dyn Store>,
+        local_key: Option<[u8; 32]>,
+        workspace_key: Option<[u8; 32]>,
+    ) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         crate::secure::create_dir(&root)?;
         crate::secure::create_dir(&root.join(COLLECTIONS_DIR))?;
@@ -121,8 +285,18 @@ impl FolderStore {
         let state = root.join(STATE_DIR);
         crate::secure::create_dir(&state)?;
 
+        let local_cipher = local_key.map(Cipher::new);
         let local_path = root.join(LOCAL_FILE);
-        let local = read_local(&local_path)?;
+        let (local, warnings) = read_local(&local_path, local_cipher.as_ref())?;
+        for warning in &warnings {
+            log::warn!("{warning}");
+        }
+        if local_cipher.is_none() && local.holds_sensitive_values() {
+            log::error!(
+                "workspace secrets have no encryption key; {} is stored in plain text",
+                LOCAL_FILE
+            );
+        }
 
         write_marker(&root, FORMAT_VERSION)?;
         write_gitignore(&root)?;
@@ -132,8 +306,21 @@ impl FolderStore {
             state,
             local: Mutex::new(local),
             history,
+            local_cipher,
+            workspace_cipher: workspace_key.map(Cipher::new),
+            warnings: Mutex::new(warnings),
             local_lock: Mutex::new(()),
         })
+    }
+
+    /// Values that could not be opened when this workspace was loaded, named so
+    /// a caller can report them. Nothing here is ever overwritten: the ciphertext
+    /// is written back verbatim.
+    pub fn local_warnings(&self) -> Vec<String> {
+        self.warnings
+            .lock()
+            .map(|warnings| warnings.clone())
+            .unwrap_or_default()
     }
 
     /// The directory that holds the workspace.
@@ -224,8 +411,21 @@ impl FolderStore {
             .map_err(|_| Error::Store("local workspace lock poisoned".to_owned()))?;
         let outcome = edit(&mut local);
         local.normalize();
-        write_json(&self.root.join(LOCAL_FILE), &*local, true)?;
+        self.write_local(&local)?;
         Ok(outcome)
+    }
+
+    /// Serialize the local state, sealing it when a key is available, and write
+    /// it atomically. Called with `local_lock` held.
+    fn write_local(&self, local: &Local) -> Result<()> {
+        if self.local_cipher.is_none() && local.holds_sensitive_values() {
+            log::error!(
+                "workspace secrets have no encryption key; {} is written in plain text",
+                LOCAL_FILE
+            );
+        }
+        let file = local.to_file(self.local_cipher.as_ref())?;
+        write_json(&self.root.join(LOCAL_FILE), &file, true)
     }
 }
 
@@ -299,7 +499,7 @@ impl Store for FolderStore {
                         .lock()
                         .map_err(|_| Error::Store("local workspace lock poisoned".to_owned()))?;
                     secrets::visit_collection_secrets(&mut collection, &mut |slot| {
-                        restore_from(slot, &local.secrets)
+                        restore_from(slot, &local.secrets, self.workspace_cipher.as_ref())
                     });
                     collections.push(collection);
                 }
@@ -347,10 +547,10 @@ impl Store for FolderStore {
                 .lock()
                 .map_err(|_| Error::Store("local workspace lock poisoned".to_owned()))?;
             secrets::visit_collection_secrets(&mut redacted, &mut |slot| {
-                redact_into(slot, &mut local.secrets)
+                redact_into(slot, &mut local.secrets, self.workspace_cipher.as_ref())
             });
             local.normalize();
-            write_json(&self.root.join(LOCAL_FILE), &*local, true)?;
+            self.write_local(&local)?;
         }
         write_json(&dir.join(COLLECTION_FILE), &redacted, false)
     }
@@ -393,7 +593,7 @@ impl Store for FolderStore {
                         .lock()
                         .map_err(|_| Error::Store("local workspace lock poisoned".to_owned()))?;
                     secrets::visit_environment_secrets(&mut environment, &mut |slot| {
-                        restore_from(slot, &local.secrets)
+                        restore_from(slot, &local.secrets, self.workspace_cipher.as_ref())
                     });
                     environments.push(environment);
                 }
@@ -442,10 +642,10 @@ impl Store for FolderStore {
                 .lock()
                 .map_err(|_| Error::Store("local workspace lock poisoned".to_owned()))?;
             secrets::visit_environment_secrets(&mut redacted, &mut |slot| {
-                redact_into(slot, &mut local.secrets)
+                redact_into(slot, &mut local.secrets, self.workspace_cipher.as_ref())
             });
             local.normalize();
-            write_json(&self.root.join(LOCAL_FILE), &*local, true)?;
+            self.write_local(&local)?;
         }
         write_json(&wanted, &redacted, false)
     }
@@ -599,11 +799,16 @@ fn slug(name: &str, id: &str) -> String {
     }
 }
 
-fn read_local(path: &Path) -> Result<Local> {
+fn read_local(path: &Path, cipher: Option<&Cipher>) -> Result<(Local, Vec<String>)> {
     match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|error| Error::Store(format!("local workspace file: {error}"))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Local::default()),
+        Ok(bytes) => {
+            let file: LocalFile = serde_json::from_slice(&bytes)
+                .map_err(|error| Error::Store(format!("local workspace file: {error}")))?;
+            Ok(Local::open(file, cipher))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok((Local::default(), Vec::new()))
+        }
         Err(error) => Err(error.into()),
     }
 }
@@ -613,25 +818,111 @@ fn read_local(path: &Path) -> Result<Local> {
 /// The tuple is only used to look a value back up, so it must stay stable
 /// across a rename of the workspace path — hence a collection id, an
 /// environment name, or a row's key rather than a path.
-fn secret_key(kind: &str, owner: &str, row: &str) -> String {
+fn slot_key(kind: &str, owner: &str, row: &str) -> String {
     format!("{kind}:{owner}:{row}")
 }
 
-/// Take one credential out of the tracked file and into `secrets`.
-fn redact_into(slot: SecretSlot<'_>, secrets: &mut BTreeMap<String, String>) {
+/// Take one credential out of the tracked file.
+///
+/// With a workspace key the value is sealed in place, so a teammate given the
+/// key out of band can read it and a clone without it cannot. Otherwise the
+/// value moves to `restbook.local.json` (itself sealed) and a placeholder is
+/// left behind. A value that is already a placeholder or a ciphertext is left
+/// alone, so re-saving a collection whose secret this machine cannot open does
+/// not destroy it.
+fn redact_into(
+    slot: SecretSlot<'_>,
+    secrets: &mut BTreeMap<String, String>,
+    workspace: Option<&Cipher>,
+) {
+    if *slot.value == REDACTED || crypto::is_envelope(slot.value) {
+        return;
+    }
+    let key = slot_key(slot.kind, slot.owner, slot.row);
+    if let Some(cipher) = workspace {
+        match cipher.seal(
+            slot.value,
+            &crypto::tracked_aad(slot.kind, slot.owner, slot.row),
+        ) {
+            Ok(envelope) => {
+                *slot.value = envelope;
+                return;
+            }
+            Err(error) => log::warn!("could not encrypt a tracked secret: {error}"),
+        }
+    }
     let value = std::mem::take(slot.value);
-    secrets.insert(secret_key(slot.kind, slot.owner, slot.row), value);
+    secrets.insert(key, value);
     *slot.value = REDACTED.to_owned();
 }
 
 /// The inverse of [`redact_into`]: put back any value this machine knows for a
-/// slot the tracked file left as [`REDACTED`].
-fn restore_from(slot: SecretSlot<'_>, secrets: &BTreeMap<String, String>) {
-    if *slot.value != REDACTED {
+/// slot the tracked file left as a placeholder, or open a ciphertext with the
+/// workspace key. A value that cannot be opened is left as it is and named, so
+/// the next save writes the same bytes back.
+fn restore_from(
+    slot: SecretSlot<'_>,
+    secrets: &BTreeMap<String, String>,
+    workspace: Option<&Cipher>,
+) {
+    let key = slot_key(slot.kind, slot.owner, slot.row);
+    if *slot.value == REDACTED {
+        if let Some(value) = secrets.get(&key) {
+            *slot.value = value.clone();
+        }
         return;
     }
-    if let Some(value) = secrets.get(&secret_key(slot.kind, slot.owner, slot.row)) {
-        *slot.value = value.clone();
+    if !crypto::is_envelope(slot.value) {
+        return;
+    }
+    match workspace.and_then(|cipher| {
+        cipher.open(
+            slot.value,
+            &crypto::tracked_aad(slot.kind, slot.owner, slot.row),
+        )
+    }) {
+        Some(plain) => *slot.value = plain,
+        None => log::warn!("a tracked secret needs the workspace key to decrypt"),
+    }
+}
+
+/// The machine key for `restbook.local.json`. A build without SQLCipher has no
+/// credential store, so the file stays plain text and the reason is reported.
+#[cfg(feature = "sqlcipher")]
+fn default_local_key() -> Option<[u8; 32]> {
+    match crate::keyring::load_or_create("workspace-local-key") {
+        Ok(key) => Some(key),
+        Err(error) => {
+            log::error!(
+                "workspace secrets cannot be encrypted ({error}); they are stored in plain text"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(not(feature = "sqlcipher"))]
+fn default_local_key() -> Option<[u8; 32]> {
+    None
+}
+
+/// The out-of-band key that makes a tracked secret readable to a teammate who
+/// clones the workspace. It is never read from the repository.
+fn workspace_key() -> Option<[u8; 32]> {
+    let Ok(text) = std::env::var("RESTBOOK_WORKSPACE_KEY") else {
+        return None;
+    };
+    if text.trim().is_empty() {
+        return None;
+    }
+    match crypto::parse_key(&text) {
+        Some(key) => Some(key),
+        None => {
+            log::error!(
+                "RESTBOOK_WORKSPACE_KEY is not a 32-byte hex or base64 key; tracked secrets stay redacted"
+            );
+            None
+        }
     }
 }
 
@@ -671,6 +962,7 @@ target/
     let mut file = File::create(&path)?;
     file.write_all(body.as_bytes())?;
     file.flush()?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -699,7 +991,10 @@ fn write_json<T: Serialize>(path: &Path, value: &T, private: bool) -> Result<()>
         File::create(&temp)?
     };
     file.write_all(&bytes)?;
+    // `flush` only drains this process's buffer; the file is unbuffered, so
+    // `sync_all` is what makes "written" true before the caller is told so.
     file.flush()?;
+    file.sync_all()?;
     drop(file);
     fs::rename(&temp, path)?;
     Ok(())
@@ -745,6 +1040,12 @@ mod tests {
         dir
     }
 
+    /// Open with encryption explicitly off: a test must not depend on the
+    /// machine's credential store, and the plaintext fallback is a real mode.
+    fn unkeyed(dir: &Path) -> Result<FolderStore> {
+        FolderStore::with_keys(dir, Arc::new(MemoryStore::new()), None, None)
+    }
+
     fn sample_collection(id: &str, name: &str) -> Collection {
         Collection {
             items: vec![CollectionItem::Folder(Folder {
@@ -764,7 +1065,7 @@ mod tests {
     fn a_workspace_roundtrips_collections_through_files() {
         let dir = temp_dir("roundtrip");
         {
-            let store = FolderStore::open(&dir).unwrap();
+            let store = unkeyed(&dir).unwrap();
             let mut collection = sample_collection("col-1", "Example");
             collection.variables = vec![Kv::new("BASE", "https://example.com")];
             collection.headers = vec![Kv::new("X-Client", "restbook")];
@@ -784,7 +1085,7 @@ mod tests {
             .join(COLLECTION_FILE);
         assert!(file.is_file(), "expected {}", file.display());
 
-        let reopened = FolderStore::open(&dir).unwrap();
+        let reopened = unkeyed(&dir).unwrap();
         let collections = reopened.collections().unwrap();
         assert_eq!(collections.len(), 1);
         assert_eq!(collections[0].name, "Example");
@@ -813,7 +1114,7 @@ mod tests {
     #[test]
     fn a_marker_and_gitignore_are_written_once() {
         let dir = temp_dir("marker");
-        let _store = FolderStore::open(&dir).unwrap();
+        let _store = unkeyed(&dir).unwrap();
         assert!(dir.join(MARKER_FILE).is_file());
         let gitignore = fs::read_to_string(dir.join(".gitignore")).unwrap();
         assert!(gitignore.contains(LOCAL_FILE));
@@ -821,7 +1122,7 @@ mod tests {
 
         // A user edit to .gitignore survives a reopen.
         fs::write(dir.join(".gitignore"), "custom\n").unwrap();
-        let _store = FolderStore::open(&dir).unwrap();
+        let _store = unkeyed(&dir).unwrap();
         assert_eq!(
             fs::read_to_string(dir.join(".gitignore")).unwrap(),
             "custom\n"
@@ -831,7 +1132,7 @@ mod tests {
     #[test]
     fn saving_twice_produces_identical_bytes() {
         let dir = temp_dir("stable");
-        let store = FolderStore::open(&dir).unwrap();
+        let store = unkeyed(&dir).unwrap();
         let collection = sample_collection("col-1", "Example");
         store.save_collection(&collection).unwrap();
         let file = dir
@@ -850,7 +1151,7 @@ mod tests {
     #[test]
     fn a_rename_moves_the_directory_and_keeps_the_id() {
         let dir = temp_dir("rename");
-        let store = FolderStore::open(&dir).unwrap();
+        let store = unkeyed(&dir).unwrap();
         let mut collection = sample_collection("col-1", "Example");
         store.save_collection(&collection).unwrap();
 
@@ -874,7 +1175,7 @@ mod tests {
     #[test]
     fn two_collections_may_share_a_name() {
         let dir = temp_dir("collision");
-        let store = FolderStore::open(&dir).unwrap();
+        let store = unkeyed(&dir).unwrap();
         store
             .save_collection(&sample_collection("aaaa1111", "API"))
             .unwrap();
@@ -892,7 +1193,7 @@ mod tests {
     #[test]
     fn deleting_a_collection_removes_its_directory() {
         let dir = temp_dir("delete");
-        let store = FolderStore::open(&dir).unwrap();
+        let store = unkeyed(&dir).unwrap();
         store
             .save_collection(&sample_collection("col-1", "Example"))
             .unwrap();
@@ -908,7 +1209,7 @@ mod tests {
     #[test]
     fn environments_roundtrip_and_rename_without_leaving_a_stale_file() {
         let dir = temp_dir("env");
-        let store = FolderStore::open(&dir).unwrap();
+        let store = unkeyed(&dir).unwrap();
         store
             .save_environment(&Environment {
                 name: "dev".to_owned(),
@@ -949,7 +1250,7 @@ mod tests {
     fn local_state_is_kept_out_of_the_tracked_files() {
         let dir = temp_dir("local");
         {
-            let store = FolderStore::open(&dir).unwrap();
+            let store = unkeyed(&dir).unwrap();
             store.set_active_environment(Some("dev")).unwrap();
             store.save_globals(&[Kv::new("token", "secret")]).unwrap();
         }
@@ -958,7 +1259,7 @@ mod tests {
         let local = fs::read_to_string(dir.join(LOCAL_FILE)).unwrap();
         assert!(local.contains("secret"));
 
-        let reopened = FolderStore::open(&dir).unwrap();
+        let reopened = unkeyed(&dir).unwrap();
         assert_eq!(
             reopened.active_environment().unwrap().as_deref(),
             Some("dev")
@@ -995,7 +1296,7 @@ mod tests {
         let jsonl_path = dir.join(STATE_DIR).join("history.jsonl");
         fs::create_dir_all(dir.join(STATE_DIR)).unwrap();
         let jsonl = crate::JsonlStore::open(&jsonl_path).unwrap();
-        let store = FolderStore::with_history(&dir, Arc::new(jsonl)).unwrap();
+        let store = FolderStore::with_keys(&dir, Arc::new(jsonl), None, None).unwrap();
         assert_eq!(store.state_dir(), dir.join(STATE_DIR));
 
         store
@@ -1018,7 +1319,7 @@ mod tests {
     #[test]
     fn a_workspace_without_an_injected_history_writes_nothing() {
         let dir = temp_dir("history-none");
-        let store = FolderStore::open(&dir).unwrap();
+        let store = unkeyed(&dir).unwrap();
         assert_eq!(
             store
                 .append_history(&sample_entry("https://example.com"))
@@ -1042,7 +1343,7 @@ mod tests {
         let sqlcipher =
             crate::sqlcipher::SqlcipherStore::open_with_key(state.join("history.db"), &[7u8; 32])
                 .unwrap();
-        let store = FolderStore::with_history(&dir, Arc::new(sqlcipher)).unwrap();
+        let store = FolderStore::with_keys(&dir, Arc::new(sqlcipher), None, None).unwrap();
 
         let mut entry = sample_entry("https://example.com/things");
         entry.response.body = SECRET.as_bytes().to_vec().into();
@@ -1082,7 +1383,7 @@ mod tests {
     fn drafts_live_in_the_local_file_and_roundtrip() {
         let dir = temp_dir("drafts");
         let id = {
-            let store = FolderStore::open(&dir).unwrap();
+            let store = unkeyed(&dir).unwrap();
             let id = store
                 .save_draft(&Draft {
                     id: 0,
@@ -1098,7 +1399,7 @@ mod tests {
         let local = fs::read_to_string(dir.join(LOCAL_FILE)).unwrap();
         assert!(local.contains("https://example.com/drafts"));
 
-        let reopened = FolderStore::open(&dir).unwrap();
+        let reopened = unkeyed(&dir).unwrap();
         let drafts = reopened.drafts().unwrap();
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].request.method, Method::Post);
@@ -1107,10 +1408,207 @@ mod tests {
         assert!(reopened.drafts().unwrap().is_empty());
     }
 
+    const LOCAL_KEY: [u8; 32] = [3; 32];
+    const OTHER_KEY: [u8; 32] = [4; 32];
+    const WORKSPACE_KEY: [u8; 32] = [5; 32];
+
+    fn keyed(dir: &Path) -> FolderStore {
+        FolderStore::with_keys(dir, Arc::new(MemoryStore::new()), Some(LOCAL_KEY), None).unwrap()
+    }
+
+    fn local_json(dir: &Path) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(dir.join(LOCAL_FILE)).unwrap()).unwrap()
+    }
+
+    fn collection_with_bearer(token: &str) -> Collection {
+        let mut collection = sample_collection("col-1", "Example");
+        let CollectionItem::Folder(folder) = &mut collection.items[0] else {
+            unreachable!();
+        };
+        let CollectionItem::Request(saved) = &mut folder.items[0] else {
+            unreachable!();
+        };
+        saved.request.auth = restbook_core::Auth::Bearer {
+            token: token.to_owned(),
+        };
+        collection
+    }
+
+    /// The values a tracked file cannot carry are sealed, not merely moved, so a
+    /// `restbook.local.json` that leaks is not a credential leak.
+    #[test]
+    fn the_local_file_holds_no_readable_secret_when_a_key_is_set() {
+        let dir = temp_dir("local-sealed");
+        keyed(&dir)
+            .save_collection(&collection_with_bearer("super-secret-token"))
+            .unwrap();
+
+        let local = fs::read_to_string(dir.join(LOCAL_FILE)).unwrap();
+        assert!(
+            !local.contains("super-secret-token"),
+            "{LOCAL_FILE} leaked the token:\n{local}"
+        );
+        assert!(local.contains(crypto::PREFIX), "the value is not sealed");
+    }
+
+    /// Sealing must not be one-way: the same key reads its own values back.
+    #[test]
+    fn a_reopen_with_the_same_key_restores_local_values() {
+        let dir = temp_dir("local-reopen");
+        {
+            let store = keyed(&dir);
+            store
+                .save_collection(&collection_with_bearer("super-secret-token"))
+                .unwrap();
+            store
+                .save_globals(&[Kv::new("token", "global-secret")])
+                .unwrap();
+        }
+
+        let reopened = keyed(&dir);
+        assert!(reopened.local_warnings().is_empty());
+        let collections = reopened.collections().unwrap();
+        let CollectionItem::Folder(folder) = &collections[0].items[0] else {
+            unreachable!();
+        };
+        let CollectionItem::Request(saved) = &folder.items[0] else {
+            unreachable!();
+        };
+        assert!(matches!(
+            &saved.request.auth,
+            restbook_core::Auth::Bearer { token } if token == "super-secret-token"
+        ));
+        assert_eq!(reopened.globals().unwrap()[0].value, "global-secret");
+    }
+
+    /// A key that did not write the file cannot read it; the value is named to
+    /// the caller and the ciphertext is written back untouched, so the machine
+    /// that owns the key still has it.
+    #[test]
+    fn a_wrong_local_key_is_reported_and_never_overwrites_the_ciphertext() {
+        let dir = temp_dir("local-wrong-key");
+        {
+            let store = keyed(&dir);
+            store
+                .save_collection(&collection_with_bearer("super-secret-token"))
+                .unwrap();
+        }
+        let sealed_before = local_json(&dir)["secrets"]["req:col-1:auth"].clone();
+        let warnings = {
+            let store =
+                FolderStore::with_keys(&dir, Arc::new(MemoryStore::new()), Some(OTHER_KEY), None)
+                    .unwrap();
+            let warnings = store.local_warnings();
+            // Something unrelated forces a rewrite of the local file.
+            store.set_active_environment(Some("dev")).unwrap();
+            warnings
+        };
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("req:col-1:auth")),
+            "the unreadable secret is not named: {warnings:?}"
+        );
+        assert_eq!(
+            local_json(&dir)["secrets"]["req:col-1:auth"],
+            sealed_before,
+            "a re-save from the wrong machine must not replace the ciphertext"
+        );
+    }
+
+    /// A file from a build before sealing is read as plain text and sealed on the
+    /// next write, so an upgrade does not lose the values it already had.
+    #[test]
+    fn a_legacy_plaintext_local_file_is_sealed_on_the_next_write() {
+        let dir = temp_dir("local-legacy");
+        fs::create_dir_all(&dir).unwrap();
+        let legacy = LocalFile {
+            globals: vec![Kv::new("token", "hunter2")],
+            secrets: BTreeMap::from([("req:col-1:auth".to_owned(), "legacy-token".to_owned())]),
+            ..LocalFile::default()
+        };
+        fs::write(dir.join(LOCAL_FILE), serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let store = keyed(&dir);
+        assert_eq!(store.globals().unwrap()[0].value, "hunter2");
+        store.set_active_environment(None).unwrap();
+
+        let local = fs::read_to_string(dir.join(LOCAL_FILE)).unwrap();
+        assert!(!local.contains("hunter2"), "the legacy value stayed clear");
+        assert!(
+            !local.contains("legacy-token"),
+            "the legacy token stayed clear"
+        );
+        assert!(local.contains(crypto::PREFIX), "the value was not sealed");
+    }
+
+    /// A workspace key seals a credential *in* the tracked file, so a teammate
+    /// given the key out of band reads it and a plain clone does not.
+    #[test]
+    fn a_workspace_key_seals_a_tracked_secret_in_place() {
+        let dir = temp_dir("workspace-key");
+        let collection = collection_with_bearer("shared-secret");
+        {
+            let store = FolderStore::with_keys(
+                &dir,
+                Arc::new(MemoryStore::new()),
+                Some(LOCAL_KEY),
+                Some(WORKSPACE_KEY),
+            )
+            .unwrap();
+            store.save_collection(&collection).unwrap();
+        }
+
+        let file = dir
+            .join(COLLECTIONS_DIR)
+            .join("example-col1")
+            .join(COLLECTION_FILE);
+        let tracked = fs::read_to_string(&file).unwrap();
+        assert!(!tracked.contains("shared-secret"), "leaked:\n{tracked}");
+        assert!(tracked.contains(crypto::PREFIX));
+        assert!(
+            !tracked.contains(REDACTED),
+            "a workspace key seals in place, not as a placeholder:\n{tracked}"
+        );
+
+        // The same key reads it back.
+        let holder = FolderStore::with_keys(
+            &dir,
+            Arc::new(MemoryStore::new()),
+            Some(LOCAL_KEY),
+            Some(WORKSPACE_KEY),
+        )
+        .unwrap();
+        let collections = holder.collections().unwrap();
+        let CollectionItem::Folder(folder) = &collections[0].items[0] else {
+            unreachable!();
+        };
+        let CollectionItem::Request(saved) = &folder.items[0] else {
+            unreachable!();
+        };
+        assert!(matches!(
+            &saved.request.auth,
+            restbook_core::Auth::Bearer { token } if token == "shared-secret"
+        ));
+
+        // A clone without the key leaves the ciphertext alone on the next save.
+        let before = fs::read(&file).unwrap();
+        let stranger =
+            FolderStore::with_keys(&dir, Arc::new(MemoryStore::new()), Some(LOCAL_KEY), None)
+                .unwrap();
+        let read_back = stranger.collections().unwrap();
+        stranger.save_collection(&read_back[0]).unwrap();
+        assert_eq!(
+            before,
+            fs::read(&file).unwrap(),
+            "a stranger's save must not rewrite the sealed secret"
+        );
+    }
+
     #[test]
     fn find_root_walks_up_from_a_nested_directory() {
         let dir = temp_dir("findroot");
-        let store = FolderStore::open(&dir).unwrap();
+        let store = unkeyed(&dir).unwrap();
         let nested = dir.join("collections").join("example-col1");
         fs::create_dir_all(&nested).unwrap();
 
@@ -1159,7 +1657,7 @@ mod tests {
         };
 
         {
-            let store = FolderStore::open(&dir).unwrap();
+            let store = unkeyed(&dir).unwrap();
             store.save_collection(&collection).unwrap();
         }
 
@@ -1183,7 +1681,7 @@ mod tests {
         assert!(gitignore.contains(LOCAL_FILE));
 
         // Reading the workspace back on this machine restores the real value.
-        let reopened = FolderStore::open(&dir).unwrap();
+        let reopened = unkeyed(&dir).unwrap();
         let collections = reopened.collections().unwrap();
         let CollectionItem::Folder(folder) = &collections[0].items[0] else {
             panic!("expected a folder");
@@ -1212,7 +1710,7 @@ mod tests {
             token: "{{TOKEN}}".to_owned(),
         };
 
-        let store = FolderStore::open(&dir).unwrap();
+        let store = unkeyed(&dir).unwrap();
         store.save_collection(&collection).unwrap();
 
         let file = dir
@@ -1256,7 +1754,7 @@ mod tests {
         }]);
 
         {
-            let store = FolderStore::open(&dir).unwrap();
+            let store = unkeyed(&dir).unwrap();
             store.save_collection(&collection).unwrap();
         }
 
@@ -1270,7 +1768,7 @@ mod tests {
         assert!(!on_disk.contains("form-secret"), "leaked:\n{on_disk}");
         assert!(on_disk.contains("application/json"), "a plain row is kept");
 
-        let reopened = FolderStore::open(&dir).unwrap();
+        let reopened = unkeyed(&dir).unwrap();
         let collections = reopened.collections().unwrap();
         let CollectionItem::Folder(folder) = &collections[0].items[0] else {
             unreachable!();
@@ -1303,7 +1801,7 @@ mod tests {
         };
 
         {
-            let store = FolderStore::open(&dir).unwrap();
+            let store = unkeyed(&dir).unwrap();
             store.save_environment(&environment).unwrap();
         }
 
@@ -1324,7 +1822,7 @@ mod tests {
         assert!(tracked.contains("HOST"), "non-secret rows are kept");
         assert!(tracked.contains(REDACTED));
 
-        let reopened = FolderStore::open(&dir).unwrap();
+        let reopened = unkeyed(&dir).unwrap();
         let environments = reopened.environments().unwrap();
         let token = environments[0]
             .vars
@@ -1353,7 +1851,7 @@ mod tests {
             location: restbook_core::ApiKeyLocation::Header,
         };
 
-        let store = FolderStore::open(&dir).unwrap();
+        let store = unkeyed(&dir).unwrap();
         store.save_collection(&collection).unwrap();
         let file = dir
             .join(COLLECTIONS_DIR)
@@ -1384,10 +1882,7 @@ mod tests {
             token: "super-secret-token".to_owned(),
         };
 
-        FolderStore::open(&dir)
-            .unwrap()
-            .save_collection(&collection)
-            .unwrap();
+        unkeyed(&dir).unwrap().save_collection(&collection).unwrap();
 
         let local = dir.join(LOCAL_FILE);
         let mode = fs::metadata(&local).unwrap().permissions().mode() & 0o777;

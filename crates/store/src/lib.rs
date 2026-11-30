@@ -5,8 +5,12 @@
 //! and `SqlcipherStore` (feature = "sqlcipher") is what the desktop app ships as
 //! its local default.
 
+mod crypto;
 mod folder;
 mod jsonl;
+
+#[cfg(feature = "sqlcipher")]
+mod keyring;
 
 pub mod secure;
 

@@ -11,10 +11,8 @@ default = []
 # toolchain and a few minutes on first build) and links libcrypto
 # dynamically, so `OPENSSL_DIR` has to point at an OpenSSL tree.
 sqlcipher = [
-    "dep:base64",
     "dep:chrono",
     "dep:keyring",
-    "dep:rand",
     "dep:rusqlite",
     "dep:zstd",
 ]
@@ -34,9 +32,10 @@ serde_json.workspace = true
 # environment is a line in `<data dir>/restbook.log`, not a lost console write.
 log = "0.4"
 
-base64 = { workspace = true, optional = true }
+base64 = { workspace = true }
+chacha20poly1305 = { workspace = true }
 chrono = { workspace = true, optional = true }
-rand = { version = "0.8", optional = true }
+rand = { version = "0.8" }
 # `bundled-sqlcipher` compiles SQLCipher and links libcrypto dynamically: the
 # OpenSSL tree comes from `OPENSSL_DIR` (see `scripts/dev.sh`) and the matching
 # DLL ships beside the exe. The `sqlcipher-vendored` feature switches that to a
