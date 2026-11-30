@@ -83,8 +83,8 @@ Three channels, in order of preference:
    pane's subscription. The canvas writes the document; panes never own it.
    Most things are this.
 2. **Events** — a pane emits an intent it cannot serve (`RequestEvent::Send`,
-   `HistoryEvent::Picked`). The workspace subscribes and performs the effect.
-   Panes stay ignorant of each other.
+   `HistoryEvent::Picked`, `HistoryEvent::ReviewRetention`). The workspace
+   subscribes and performs the effect. Panes stay ignorant of each other.
 3. **`WindowExt`** — `open_dialog`, `open_sheet`, `push_notification`. Called by
    the canvas, never by a pane. A pane that opens its own dialog has quietly
    decided it is allowed to be modal, which is a placement decision.

@@ -166,6 +166,23 @@ fn history_page(settings: &Entity<Settings>) -> SettingPage {
         .icon(IconName::Clock)
         .description("How past sends are searched, and how many and how long are kept.")
         .group(
+            SettingGroup::new().title("Retention").item(
+                SettingItem::new(
+                    "Remove old history",
+                    bool_field(
+                        settings,
+                        |current| current.retention_enabled,
+                        |next, value| next.retention_enabled = value,
+                        true,
+                    ),
+                )
+                .description(
+                    "When on, sends past the limits below are offered for removal and are \
+                     removed only after you confirm. When off, nothing is ever removed.",
+                ),
+            ),
+        )
+        .group(
             SettingGroup::new()
                 .title("Limits")
                 .items(NumberField::ALL.into_iter().map(|field| {

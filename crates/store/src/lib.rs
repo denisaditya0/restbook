@@ -127,6 +127,11 @@ impl Store for MemoryStore {
         Ok((before - entries.len()) as u64)
     }
 
+    fn history_retention(&self, keep: u32, cutoff: Option<DateTime<Utc>>) -> Result<u64> {
+        let entries = self.entries.lock().map_err(poisoned)?;
+        Ok(retention_remove(&entries, keep, cutoff))
+    }
+
     fn delete_history(&self, id: i64) -> Result<bool> {
         let mut entries = self.entries.lock().map_err(poisoned)?;
         let before = entries.len();
@@ -241,6 +246,30 @@ impl Store for MemoryStore {
 
 fn poisoned<T>(_: T) -> Error {
     Error::Store("history lock poisoned".to_owned())
+}
+
+/// How many entries a retention pass would drop: those outside the newest
+/// `keep` by send time, plus those received before `cutoff` when one is given.
+/// Shared by the stores that keep history in memory or in a flat file.
+pub(crate) fn retention_remove(
+    entries: &[HistoryEntry],
+    keep: u32,
+    cutoff: Option<DateTime<Utc>>,
+) -> u64 {
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&a, &b| {
+        entries[b]
+            .response
+            .received_at
+            .cmp(&entries[a].response.received_at)
+            .then(entries[b].id.cmp(&entries[a].id))
+    });
+    let kept = order
+        .iter()
+        .take(keep as usize)
+        .filter(|&&index| cutoff.is_none_or(|c| entries[index].response.received_at >= c))
+        .count();
+    (entries.len() - kept) as u64
 }
 
 /// Rows owned by `origin`, newest first, capped at `limit`. Shared by the
@@ -596,6 +625,29 @@ mod tests {
 
         // Nothing older than the cutoff remains, so a second pass is a no-op.
         assert_eq!(store.trim_history_older_than(cutoff).unwrap(), 0);
+    }
+
+    #[test]
+    fn retention_forecast_counts_rows_past_either_limit() {
+        let store = MemoryStore::new();
+        for _ in 0..12 {
+            store.append_history(&entry()).unwrap();
+        }
+
+        // Twelve sends, keep ten: two fall outside the newest ten.
+        assert_eq!(store.history_retention(10, None).unwrap(), 2);
+        // Under the count and no age window: nothing to remove.
+        assert_eq!(store.history_retention(100, None).unwrap(), 0);
+
+        // An age window that predates every send would remove them all.
+        let future_cutoff = chrono::Utc::now() + chrono::Duration::days(1);
+        assert_eq!(
+            store.history_retention(100, Some(future_cutoff)).unwrap(),
+            12
+        );
+        // A cutoff in the past keeps every recent send.
+        let past_cutoff = chrono::Utc::now() - chrono::Duration::days(1);
+        assert_eq!(store.history_retention(100, Some(past_cutoff)).unwrap(), 0);
     }
 
     #[test]

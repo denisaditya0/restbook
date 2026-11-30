@@ -419,6 +419,41 @@ pub(super) fn trim_history_older_than(
     Ok(removed as u64)
 }
 
+pub(super) fn history_retention(
+    store: &SqlcipherStore,
+    keep: u32,
+    cutoff: Option<DateTime<Utc>>,
+) -> Result<u64> {
+    let conn = store
+        .conn
+        .lock()
+        .map_err(|_| Error::Store("history lock poisoned".to_owned()))?;
+
+    let removed: i64 = match cutoff {
+        Some(cutoff) => conn
+            .query_row(
+                "SELECT COUNT(*) FROM executions
+                 WHERE id NOT IN (
+                     SELECT id FROM executions ORDER BY received_at DESC, id DESC LIMIT ?1
+                 ) OR received_at < ?2",
+                params![keep as i64, cutoff.timestamp_millis()],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?,
+        None => conn
+            .query_row(
+                "SELECT COUNT(*) FROM executions
+                 WHERE id NOT IN (
+                     SELECT id FROM executions ORDER BY received_at DESC, id DESC LIMIT ?1
+                 )",
+                params![keep as i64],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?,
+    };
+    Ok(removed as u64)
+}
+
 pub(super) fn delete_history(store: &SqlcipherStore, id: i64) -> Result<bool> {
     let mut conn = store
         .conn

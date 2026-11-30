@@ -7,7 +7,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Utc};
 use gpui_kit::*;
 
 use restbook_core::{
@@ -210,16 +209,6 @@ impl Workspace {
         // The sidebar keeps its own handle on the store, so refreshing it from
         // the task needs nothing to travel back out but the reload call.
         let history = self.panes.history.clone();
-        // Read retention now, on the foreground: the background insert below must
-        // not touch the settings entity, and the cap cannot change mid-send in a
-        // way that matters.
-        let retention = self.settings.read(cx).current().history_max_entries;
-        // The age window, if any, is turned into one instant here on the
-        // foreground so the background insert does not read a clock the trim
-        // cannot share.
-        let age_days = self.settings.read(cx).current().history_max_age_days;
-        let retention_cutoff: Option<DateTime<Utc>> =
-            (age_days > 0).then(|| Utc::now() - Duration::days(age_days as i64));
         // Who the send belongs to for history scoping, by the same reasoning.
         let origin = self
             .tabs
@@ -383,13 +372,9 @@ impl Workspace {
                         origin,
                     };
                     if store.append_history(&entry).is_ok() {
-                        // Retention runs with the insert so the store cannot grow
-                        // without bound. A failed trim is not worth reporting: the
-                        // row is already saved and the next send retries.
-                        let _ = store.trim_history(retention);
-                        if let Some(cutoff) = retention_cutoff {
-                            let _ = store.trim_history_older_than(cutoff);
-                        }
+                        // Retention is not applied here: it is offered in the
+                        // History pane and trimmed only after the user confirms,
+                        // so a send never silently deletes an older one.
                         true
                     } else {
                         false
