@@ -226,11 +226,12 @@ pub(super) fn append_history(store: &SqlcipherStore, entry: &HistoryEntry) -> Re
     Ok(execution_id)
 }
 
-pub(super) fn search_history(
+pub(super) fn search_history_page(
     store: &SqlcipherStore,
     query: &str,
     filter: &HistoryFilter,
     limit: u32,
+    after: Option<HistoryCursor>,
 ) -> Result<Vec<HistoryHit>> {
     let conn = store
         .conn
@@ -243,12 +244,12 @@ pub(super) fn search_history(
     if store.fts && trimmed.chars().count() >= 3 {
         // A corrupt or half-written index must not break search, so any FTS
         // error falls through to the `LIKE` scan below.
-        if let Ok(hits) = search_history_fts(&conn, trimmed, filter, limit) {
+        if let Ok(hits) = search_history_fts(&conn, trimmed, filter, limit, after) {
             return Ok(hits);
         }
     }
 
-    search_history_like(&conn, trimmed, filter, limit)
+    search_history_like(&conn, trimmed, filter, limit, after)
 }
 
 pub(super) fn get_history(store: &SqlcipherStore, id: i64) -> Result<Option<HistoryEntry>> {
@@ -628,6 +629,7 @@ fn search_history_like(
     query: &str,
     filter: &HistoryFilter,
     limit: u32,
+    after: Option<HistoryCursor>,
 ) -> Result<Vec<HistoryHit>> {
     let pattern = format!("%{}%", query.to_ascii_lowercase());
 
@@ -642,6 +644,7 @@ fn search_history_like(
     let mut values = vec![Value::Text(pattern)];
     let mut next = 1;
     push_filter(&mut sql, &mut values, filter, &mut next);
+    push_cursor(&mut sql, &mut values, after, &mut next);
     next += 1;
     sql.push_str(&format!(
         " ORDER BY e.received_at DESC, e.id DESC LIMIT ?{next}"
@@ -668,6 +671,7 @@ fn search_history_fts(
     query: &str,
     filter: &HistoryFilter,
     limit: u32,
+    after: Option<HistoryCursor>,
 ) -> Result<Vec<HistoryHit>> {
     let phrase = format!("\"{}\"", query.replace('"', "\"\""));
 
@@ -681,6 +685,7 @@ fn search_history_fts(
     let mut values = vec![Value::Text(phrase)];
     let mut next = 1;
     push_filter(&mut sql, &mut values, filter, &mut next);
+    push_cursor(&mut sql, &mut values, after, &mut next);
     next += 1;
     sql.push_str(&format!(
         " ORDER BY e.received_at DESC, e.id DESC LIMIT ?{next}"
@@ -744,6 +749,28 @@ fn push_filter(
         sql.push_str(&format!(" AND e.received_at <= ?{next}"));
         values.push(Value::Integer(until.timestamp_millis()));
     }
+}
+
+/// Append the keyset predicate for `after`: strictly older than the cursor under
+/// the `received_at DESC, id DESC` order, so a next page never repeats or skips
+/// a row even if a new send lands between pages.
+fn push_cursor(
+    sql: &mut String,
+    values: &mut Vec<Value>,
+    after: Option<HistoryCursor>,
+    next: &mut usize,
+) {
+    let Some(cursor) = after else {
+        return;
+    };
+    let at = *next + 1;
+    let id = *next + 2;
+    *next += 2;
+    sql.push_str(&format!(
+        " AND (e.received_at < ?{at} OR (e.received_at = ?{at} AND e.id < ?{id}))"
+    ));
+    values.push(Value::Integer(cursor.at_millis));
+    values.push(Value::Integer(cursor.id));
 }
 
 fn history_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryHit> {

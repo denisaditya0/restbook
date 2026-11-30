@@ -15,7 +15,7 @@ use gpui_kit::component::{h_flex, v_flex, Selectable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use restbook_core::{HistoryFilter, HistoryHit, Method, Origin, Store};
+use restbook_core::{HistoryCursor, HistoryFilter, HistoryHit, Method, Origin, Store};
 
 use crate::actions::{shortcut, SendRequest};
 use crate::document::Document;
@@ -168,6 +168,11 @@ pub(crate) struct HistoryPanel {
     /// pane can offer the review. `0` when retention is off or nothing is past
     /// the limits, which also hides the banner.
     retention_remove: u64,
+    /// The cursor the next page continues from: the oldest loaded hit, or `None`
+    /// once the first page itself is short.
+    cursor: Option<HistoryCursor>,
+    /// Whether the store has returned a short page, so "Load more" is hidden.
+    exhausted: bool,
     focus_handle: FocusHandle,
 }
 
@@ -282,7 +287,10 @@ impl HistoryPanel {
             "",
             &HistoryFilter::default(),
             limit,
+            None,
         );
+        let cursor = cursor_of(hits.last());
+        let exhausted = hits.len() < limit as usize;
         let retention_remove = retention_limits(settings.read(cx).current())
             .map(|(keep, cutoff)| store.history_retention(keep, cutoff).unwrap_or(0))
             .unwrap_or(0);
@@ -304,6 +312,8 @@ impl HistoryPanel {
             sent_within: SentWithin::Any,
             selected: None,
             retention_remove,
+            cursor,
+            exhausted,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -353,6 +363,7 @@ impl HistoryPanel {
                         &query,
                         &filter,
                         limit,
+                        None,
                     );
                     let retention_remove = retention
                         .map(|(keep, cutoff)| store.history_retention(keep, cutoff).unwrap_or(0))
@@ -362,11 +373,60 @@ impl HistoryPanel {
                 .await;
             this.update(cx, |panel, cx| {
                 if panel.reload_epoch == epoch {
+                    let exhausted = hits.len() < limit as usize;
+                    panel.cursor = cursor_of(hits.last());
+                    panel.exhausted = exhausted;
                     panel.hits = hits;
                     panel.error = error;
                     panel.retention_remove = retention_remove;
                     cx.notify();
                 }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Append the next page after the last loaded hit. Only *All* paginates;
+    /// *This request* is already one request's sends and loads in full.
+    pub(crate) fn load_more(&mut self, cx: &mut Context<Self>) {
+        let Some(after) = self.cursor else {
+            return;
+        };
+        if self.exhausted || self.scope != Scope::All {
+            return;
+        }
+
+        self.reload_epoch = self.reload_epoch.wrapping_add(1);
+        let epoch = self.reload_epoch;
+        let query = self.query.read(cx).value().to_string();
+        let limit = self.settings.read(cx).current().history_limit;
+        let filter = self.history_filter();
+        let store = self.store.clone();
+
+        cx.spawn(async move |this, cx| {
+            let page = cx
+                .background_spawn(async move {
+                    store.search_history_page(&query, &filter, limit, Some(after))
+                })
+                .await;
+            this.update(cx, |panel, cx| {
+                if panel.reload_epoch != epoch {
+                    return;
+                }
+                match page {
+                    Ok(page) => {
+                        panel.exhausted = page.len() < limit as usize;
+                        panel.hits.extend(page);
+                        panel.cursor = cursor_of(panel.hits.last());
+                        panel.error = None;
+                    }
+                    Err(error) => {
+                        log::error!("failed to load more history: {error}");
+                        panel.error = Some(error.to_string().into());
+                    }
+                }
+                cx.notify();
             })
             .ok();
         })
@@ -583,6 +643,24 @@ impl HistoryPanel {
             .into_any_element()
     }
 
+    /// The footer shown while the store still has older pages. Only *All*
+    /// paginates, so it is hidden under *This request* and once a short page
+    /// says there is nothing more.
+    fn load_more_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
+            .flex_none()
+            .justify_center()
+            .py(px(self.metrics.space_xs))
+            .child(
+                Button::new("history-load-more")
+                    .label("Load more")
+                    .compact()
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| this.load_more(cx))),
+            )
+            .into_any_element()
+    }
+
     fn render_hits(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = &self.palette;
 
@@ -679,6 +757,9 @@ impl HistoryPanel {
 /// to know whether an empty list means "no sends" or "the read failed". The
 /// log line stays for a bug report; the returned message is what the list
 /// shows in the empty state's place.
+/// One page of the list. The arguments are the same dimensions every caller in
+/// the pane already holds, so a params struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 fn search(
     store: &dyn Store,
     scope: Scope,
@@ -687,11 +768,13 @@ fn search(
     query: &str,
     filter: &HistoryFilter,
     limit: u32,
+    after: Option<HistoryCursor>,
 ) -> (Vec<HistoryHit>, Option<SharedString>) {
     let result = match scope {
-        Scope::All => store.search_history(query, filter, limit),
+        Scope::All => store.search_history_page(query, filter, limit, after),
         // The owner's rows are the request's sends; the query box still filters
-        // those rows, but it cannot widen the list past the owner.
+        // those rows, but it cannot widen the list past the owner. One request's
+        // history loads in full, so it does not paginate.
         Scope::Request => {
             scoped_rows(store, origin, url, filter, limit).map(|hits| filter_by_query(hits, query))
         }
@@ -703,6 +786,18 @@ fn search(
             (Vec::new(), Some(error.to_string().into()))
         }
     }
+}
+
+/// The cursor the next page continues from: the last hit's `(at, id)`. `None`
+/// when the hit carries a timestamp that does not parse, which simply stops
+/// pagination rather than guessing.
+fn cursor_of(hit: Option<&HistoryHit>) -> Option<HistoryCursor> {
+    let hit = hit?;
+    let at = chrono::DateTime::parse_from_rfc3339(&hit.at).ok()?;
+    Some(HistoryCursor {
+        at_millis: at.timestamp_millis(),
+        id: hit.id,
+    })
 }
 
 /// The rows that belong to one request.
@@ -833,6 +928,10 @@ impl Render for HistoryPanel {
                     .min_h_0()
                     .py(px(self.metrics.space_xs))
                     .child(self.render_hits(window, cx)),
+            )
+            .when(
+                self.scope == Scope::All && !self.exhausted && !self.hits.is_empty(),
+                |style| style.child(self.load_more_row(cx)),
             )
     }
 }
