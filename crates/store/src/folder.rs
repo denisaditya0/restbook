@@ -1300,6 +1300,7 @@ mod tests {
             },
             url: url.to_owned(),
             origin: Origin::default(),
+            truncated: false,
         }
     }
 

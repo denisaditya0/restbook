@@ -441,6 +441,7 @@ async fn send(store: &dyn Store, args: SendArgs) -> Result<()> {
         url: prepared.url.to_string(),
         // The CLI has no collections or drafts, so its sends are unowned.
         origin: Origin::default(),
+        truncated: false,
     })?;
 
     Ok(())

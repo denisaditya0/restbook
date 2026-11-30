@@ -686,6 +686,7 @@ fn seed_store(store: &MemoryStore) {
             response: fixture_response(status, Duration::milliseconds(90 + index as i64 * 20)),
             url: FIXTURE_URL.to_owned(),
             origin: owner.clone(),
+            truncated: false,
         };
         seeded(store.append_history(&entry), "history row");
     }

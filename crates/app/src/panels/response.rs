@@ -2712,6 +2712,7 @@ mod render_tests {
                 },
                 url: url.to_owned(),
                 origin,
+                truncated: false,
             })
             .expect("the in-memory store accepts history");
     }

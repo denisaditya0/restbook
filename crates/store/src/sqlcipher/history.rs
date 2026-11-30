@@ -48,6 +48,10 @@ fn decode_body(
 }
 
 pub(super) fn append_history(store: &SqlcipherStore, entry: &HistoryEntry) -> Result<i64> {
+    // Cap the body before it is encoded so the store never holds more than the
+    // limit for one send, and the entry records that it was cut.
+    let capped = restbook_core::store::cap_entry_body(entry);
+    let entry = &capped;
     let mut conn = store
         .conn
         .lock()
@@ -68,6 +72,7 @@ pub(super) fn append_history(store: &SqlcipherStore, entry: &HistoryEntry) -> Re
         received_at,
         final_url: entry.response.final_url.clone(),
         redirects: entry.response.redirects.clone(),
+        truncated: entry.truncated,
     };
 
     // The history row and its search index row are written together so they
@@ -247,6 +252,7 @@ pub(super) fn get_history(store: &SqlcipherStore, id: i64) -> Result<Option<Hist
         request,
         url,
         origin: origin_from_parts(&origin_kind, &origin_id),
+        truncated: stored.truncated,
         response: ResponseRecord {
             status: stored.status,
             headers: stored.headers,
@@ -767,4 +773,8 @@ struct StoredResponse {
     final_url: Option<String>,
     #[serde(default)]
     redirects: Vec<RedirectHop>,
+    // Added with the body cap: a row stored before it loads as untruncated,
+    // which is right because nothing ever capped those bodies.
+    #[serde(default)]
+    truncated: bool,
 }
