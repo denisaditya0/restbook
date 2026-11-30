@@ -23,7 +23,7 @@ pub mod sqlcipher;
 use std::sync::Mutex;
 
 use restbook_core::chrono::{DateTime, Utc};
-use restbook_core::store::{trim_target, Draft};
+use restbook_core::store::{cap_entry_body, trim_target, Draft};
 use restbook_core::{
     Collection, Environment, Error, HistoryEntry, HistoryFilter, HistoryHit, HistoryStats, Kv,
     Origin, Result, Store,
@@ -61,7 +61,7 @@ impl Store for MemoryStore {
     fn append_history(&self, entry: &HistoryEntry) -> Result<i64> {
         let mut entries = self.entries.lock().map_err(poisoned)?;
         let id = entries.last().map(|entry| entry.id + 1).unwrap_or(1);
-        let mut stored = entry.clone();
+        let mut stored = cap_entry_body(entry);
         stored.id = id;
         entries.push(stored);
         Ok(id)
@@ -364,6 +364,7 @@ mod tests {
                 redirects: Vec::new(),
             },
             origin: Origin::default(),
+            truncated: false,
         }
     }
 
@@ -625,6 +626,27 @@ mod tests {
 
         // Nothing older than the cutoff remains, so a second pass is a no-op.
         assert_eq!(store.trim_history_older_than(cutoff).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_body_over_the_cap_is_stored_truncated_and_marked() {
+        let store = MemoryStore::new();
+
+        let mut big = entry();
+        big.response.body = vec![b'x'; restbook_core::store::MAX_STORED_BODY_BYTES + 1024].into();
+        let id = store.append_history(&big).unwrap();
+        let stored = store.get_history(id).unwrap().unwrap();
+        assert!(stored.truncated, "the entry should be marked truncated");
+        assert_eq!(
+            stored.response.body.len(),
+            restbook_core::store::MAX_STORED_BODY_BYTES
+        );
+
+        // A body within the cap is stored whole and unflagged.
+        let id = store.append_history(&entry()).unwrap();
+        let small = store.get_history(id).unwrap().unwrap();
+        assert!(!small.truncated);
+        assert_eq!(small.response.body.len(), 0);
     }
 
     #[test]

@@ -370,6 +370,7 @@ impl Workspace {
                         response: stored_response,
                         url: stored_url,
                         origin,
+                        truncated: false,
                     };
                     if store.append_history(&entry).is_ok() {
                         // Retention is not applied here: it is offered in the

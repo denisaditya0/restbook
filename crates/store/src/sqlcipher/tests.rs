@@ -31,6 +31,7 @@ fn sample_entry() -> HistoryEntry {
 
     HistoryEntry {
         id: 0,
+        truncated: false,
         url: request.url.clone(),
         request,
         response: ResponseRecord {
@@ -483,6 +484,34 @@ fn retention_forecast_counts_executions_past_either_limit() {
 }
 
 #[test]
+fn a_body_over_the_cap_is_stored_truncated_and_marked() {
+    let _guard = exclusive();
+    let dir = test_dir("restbook-sqlcipher-body-cap-test");
+    let db = dir.join("history.db");
+    let cap = restbook_core::store::MAX_STORED_BODY_BYTES;
+
+    let id = {
+        let store = open_test(&db).unwrap();
+        let mut entry = sample_entry();
+        entry.response.body = vec![b'x'; cap + 4_096].into();
+        let id = store.append_history(&entry).unwrap();
+        let loaded = store.get_history(id).unwrap().unwrap();
+        assert!(loaded.truncated, "the entry should be marked truncated");
+        assert_eq!(loaded.response.body.len(), cap);
+        id
+    };
+
+    // The flag and the cut survive a reopen: a later session must not read the
+    // short body as the whole response.
+    let reopened = open_test(&db).unwrap();
+    let loaded = reopened.get_history(id).unwrap().unwrap();
+    assert!(loaded.truncated);
+    assert_eq!(loaded.response.body.len(), cap);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn filters_narrow_the_index_and_the_scan_alike() {
     let _guard = exclusive();
     let dir = test_dir("restbook-sqlcipher-filter-test");
@@ -633,6 +662,7 @@ fn entry_named(method: Method, url: &str, name: &str, at_ms: i64) -> HistoryEntr
     request.name = name.to_owned();
     HistoryEntry {
         id: 0,
+        truncated: false,
         url: url.to_owned(),
         request,
         response: ResponseRecord {

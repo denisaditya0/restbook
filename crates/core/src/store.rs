@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::model::{Collection, Environment, Kv, RequestDef, ResponseRecord};
+use crate::model::{Collection, Environment, Kv, RequestDef, ResponseBody, ResponseRecord};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -22,6 +22,10 @@ pub struct HistoryEntry {
     /// [`Origin::Standalone`], which is exactly right: they predate ownership.
     #[serde(default)]
     pub origin: Origin,
+    /// Whether the stored body was cut at [`MAX_STORED_BODY_BYTES`]. `false` for
+    /// a live response and for rows written before the field existed.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// The saved request or draft a send belonged to.
@@ -141,6 +145,26 @@ impl HistoryFilter {
 pub fn trim_target(keep: u32) -> usize {
     let reserve = (keep / 10).max(1);
     keep.saturating_sub(reserve) as usize
+}
+
+/// The largest response body kept in history. A larger body is cut when it is
+/// recorded and its entry is marked [`HistoryEntry::truncated`], so one huge
+/// response cannot pin the store while a normal API payload is kept whole.
+pub const MAX_STORED_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// A copy of `entry` with its memory body capped at [`MAX_STORED_BODY_BYTES`]
+/// and the flag raised when anything was cut. A body within the cap is returned
+/// unchanged. Streaming (`File`) bodies are left alone; they already live on
+/// disk and carry their own length.
+pub fn cap_entry_body(entry: &HistoryEntry) -> HistoryEntry {
+    let mut capped = entry.clone();
+    if let ResponseBody::Memory(bytes) = &mut capped.response.body {
+        if bytes.len() > MAX_STORED_BODY_BYTES {
+            bytes.truncate(MAX_STORED_BODY_BYTES);
+            capped.truncated = true;
+        }
+    }
+    capped
 }
 
 /// An unsaved request kept across restarts.

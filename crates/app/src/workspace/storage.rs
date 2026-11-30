@@ -632,6 +632,7 @@ mod tests {
             },
             url: url.to_owned(),
             origin: restbook_core::Origin::default(),
+            truncated: false,
         }
     }
 

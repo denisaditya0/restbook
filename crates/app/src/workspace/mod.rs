@@ -2059,6 +2059,7 @@ mod tests {
                             response: responded(),
                             url: "https://api.test/picked".to_owned(),
                             origin: Default::default(),
+                            truncated: false,
                         })
                         .expect("the store records the send");
                     while !workspace.tabs.is_empty() {
@@ -2111,6 +2112,7 @@ mod tests {
                             response: responded(),
                             url: "https://api.test/picked".to_owned(),
                             origin: Default::default(),
+                            truncated: false,
                         })
                         .expect("the store records the send");
                     (id, document.read(cx).url())
@@ -2148,6 +2150,7 @@ mod tests {
                             origin: Origin::Saved {
                                 node: "deleted-node".to_owned(),
                             },
+                            truncated: false,
                         })
                         .expect("the store records the send")
                 })
@@ -2200,6 +2203,7 @@ mod tests {
                             response: responded(),
                             url: "https://api.test/picked".to_owned(),
                             origin: Origin::Standalone,
+                            truncated: false,
                         })
                         .expect("the store records the send")
                 })

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use restbook_core::chrono::{DateTime, Utc};
-use restbook_core::store::{trim_target, Draft};
+use restbook_core::store::{cap_entry_body, trim_target, Draft};
 use restbook_core::{
     Collection, Environment, Error, HistoryEntry, HistoryFilter, HistoryHit, HistoryStats, Kv,
     Origin, Result, Store,
@@ -184,7 +184,7 @@ impl Store for JsonlStore {
             .map(|entry| entry.id + 1)
             .unwrap_or(1);
 
-        let mut stored = entry.clone();
+        let mut stored = cap_entry_body(entry);
         stored.id = next_id;
 
         let mut file = crate::secure::open_append(&self.path)?;
@@ -566,6 +566,7 @@ mod tests {
                 redirects: Vec::new(),
             },
             origin: Origin::default(),
+            truncated: false,
         }
     }
 
