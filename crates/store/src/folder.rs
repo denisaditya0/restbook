@@ -455,6 +455,13 @@ impl Store for FolderStore {
         self.history.trim_history(keep)
     }
 
+    fn trim_history_older_than(
+        &self,
+        cutoff: restbook_core::chrono::DateTime<restbook_core::chrono::Utc>,
+    ) -> Result<u64> {
+        self.history.trim_history_older_than(cutoff)
+    }
+
     fn delete_history(&self, id: i64) -> Result<bool> {
         self.history.delete_history(id)
     }

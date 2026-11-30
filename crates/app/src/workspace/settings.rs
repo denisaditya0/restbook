@@ -33,6 +33,10 @@ pub(crate) struct AppSettings {
     /// older sends are pruned after a successful `append_history`, so the
     /// database cannot grow without bound. See [`NumberField::HistoryMaxEntries`].
     pub(crate) history_max_entries: u32,
+    /// Drop history older than this many days after a successful send. `0` keeps
+    /// everything, which is the default so an upgrade never silently deletes a
+    /// user's history. See [`NumberField::HistoryMaxAgeDays`].
+    pub(crate) history_max_age_days: u32,
     /// The metrics multiplier, `1.0` at rest. Persisted here rather than in the
     /// theme file so a theme stays a pure look.
     pub(crate) zoom: f32,
@@ -68,6 +72,7 @@ impl Default for AppSettings {
             pretty_responses: true,
             history_limit: 50,
             history_max_entries: 1_000,
+            history_max_age_days: 0,
             zoom: 1.0,
             appearance: crate::theme::Appearance::System,
             theme: None,
@@ -135,6 +140,11 @@ pub(crate) const HISTORY_LIMIT_MAX: u32 = 1_000;
 pub(crate) const HISTORY_MAX_ENTRIES_MIN: u32 = 100;
 pub(crate) const HISTORY_MAX_ENTRIES_MAX: u32 = 100_000;
 
+/// Age bounds. `0` means "keep forever" and is the floor; the ceiling is ten
+/// years so a hand-edited value stays a duration and not a typo'd silence.
+pub(crate) const HISTORY_MAX_AGE_DAYS_MIN: u32 = 0;
+pub(crate) const HISTORY_MAX_AGE_DAYS_MAX: u32 = 3_650;
+
 /// How many workspace roots the Storage page remembers. A short list stays
 /// scannable; an older entry is dropped rather than growing the file forever.
 pub(crate) const RECENT_WORKSPACES_MAX: usize = 8;
@@ -166,16 +176,25 @@ pub(crate) struct NumberSpec {
 /// and the persistence are all shared, so adding one is a variant plus one arm
 /// in each accessor. Action-style settings (clear history, reset zoom) use the
 /// same [`Settings::update`] seam and need no input plumbing.
+///
+/// The `History` prefix is not redundant with the enum name: the enum is generic
+/// over every numeric preference, so it separates these from a future field such
+/// as a timeout.
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NumberField {
     HistoryLimit,
     HistoryMaxEntries,
+    HistoryMaxAgeDays,
 }
 
 impl NumberField {
     /// Every numeric preference, in the order the dialog shows them.
-    pub(crate) const ALL: [NumberField; 2] =
-        [NumberField::HistoryLimit, NumberField::HistoryMaxEntries];
+    pub(crate) const ALL: [NumberField; 3] = [
+        NumberField::HistoryLimit,
+        NumberField::HistoryMaxEntries,
+        NumberField::HistoryMaxAgeDays,
+    ];
 
     pub(crate) fn spec(self) -> NumberSpec {
         match self {
@@ -191,6 +210,12 @@ impl NumberField {
                 min: HISTORY_MAX_ENTRIES_MIN,
                 max: HISTORY_MAX_ENTRIES_MAX,
             },
+            NumberField::HistoryMaxAgeDays => NumberSpec {
+                label: "History max age",
+                hint: "Days to keep; 0 keeps everything.",
+                min: HISTORY_MAX_AGE_DAYS_MIN,
+                max: HISTORY_MAX_AGE_DAYS_MAX,
+            },
         }
     }
 
@@ -199,6 +224,7 @@ impl NumberField {
         match self {
             NumberField::HistoryLimit => settings.history_limit,
             NumberField::HistoryMaxEntries => settings.history_max_entries,
+            NumberField::HistoryMaxAgeDays => settings.history_max_age_days,
         }
     }
 
@@ -208,6 +234,7 @@ impl NumberField {
         match self {
             NumberField::HistoryLimit => settings.history_limit = value,
             NumberField::HistoryMaxEntries => settings.history_max_entries = value,
+            NumberField::HistoryMaxAgeDays => settings.history_max_age_days = value,
         }
     }
 
@@ -323,7 +350,8 @@ mod tests {
     // macro set shadows `#[test]`.
     use super::{
         AppSettings, NumberField, SaveOnQuit, HISTORY_LIMIT_MAX, HISTORY_LIMIT_MIN,
-        HISTORY_MAX_ENTRIES_MAX, HISTORY_MAX_ENTRIES_MIN, RECENT_WORKSPACES_MAX,
+        HISTORY_MAX_AGE_DAYS_MAX, HISTORY_MAX_ENTRIES_MAX, HISTORY_MAX_ENTRIES_MIN,
+        RECENT_WORKSPACES_MAX,
     };
 
     #[test]
@@ -356,6 +384,9 @@ mod tests {
         // Retention is on by default, so an untouched install cannot grow
         // forever.
         assert_eq!(settings.history_max_entries, 1_000);
+        // Age retention is off by default: an upgrade never silently deletes a
+        // history a user still wanted.
+        assert_eq!(settings.history_max_age_days, 0);
         // A file written before the field existed still asks for checks.
         assert!(settings.check_updates);
         // An older file has no quit preference, so it must ask rather than
@@ -383,6 +414,16 @@ mod tests {
         assert_eq!(field.parse("1"), Some(HISTORY_MAX_ENTRIES_MIN));
         assert_eq!(field.parse("999999"), Some(HISTORY_MAX_ENTRIES_MAX));
         assert_eq!(field.parse("2000"), Some(2000));
+    }
+
+    #[test]
+    fn age_retention_keeps_zero_and_caps_a_typo() {
+        let field = NumberField::HistoryMaxAgeDays;
+        // Zero is a real value: it means "keep everything", not "missing".
+        assert_eq!(field.parse("0"), Some(0));
+        assert_eq!(field.parse("90"), Some(90));
+        // A typo cannot pin history to a decade-plus of silence.
+        assert_eq!(field.parse("999999"), Some(HISTORY_MAX_AGE_DAYS_MAX));
     }
 
     #[test]

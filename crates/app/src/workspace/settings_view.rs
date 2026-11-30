@@ -164,7 +164,7 @@ fn general_page(
 fn history_page(settings: &Entity<Settings>) -> SettingPage {
     SettingPage::new("History")
         .icon(IconName::Clock)
-        .description("How past sends are searched, and how many are kept.")
+        .description("How past sends are searched, and how many and how long are kept.")
         .group(
             SettingGroup::new()
                 .title("Limits")

@@ -208,6 +208,12 @@ pub trait Store: Send + Sync + 'static {
     /// every send.
     fn trim_history(&self, keep: u32) -> Result<u64>;
 
+    /// Drop every history entry received before `cutoff`, returning how many
+    /// were removed. The retention window is an app preference, so the store
+    /// takes the instant rather than owning a duration; `0 days` means the
+    /// caller does not call this at all.
+    fn trim_history_older_than(&self, cutoff: DateTime<Utc>) -> Result<u64>;
+
     /// Remove one history entry by id, returning whether one was removed.
     /// Removing an id that is already gone is not an error: another window may
     /// have trimmed it between the search and the click.

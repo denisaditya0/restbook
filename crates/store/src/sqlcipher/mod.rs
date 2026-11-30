@@ -82,6 +82,10 @@ impl Store for SqlcipherStore {
         history::trim_history(self, keep)
     }
 
+    fn trim_history_older_than(&self, cutoff: chrono::DateTime<chrono::Utc>) -> Result<u64> {
+        history::trim_history_older_than(self, cutoff)
+    }
+
     fn delete_history(&self, id: i64) -> Result<bool> {
         history::delete_history(self, id)
     }

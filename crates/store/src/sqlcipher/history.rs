@@ -1,5 +1,6 @@
 //! Stored executions: append, search, restore, and prune.
 
+use chrono::{DateTime, Utc};
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter};
 
@@ -365,6 +366,49 @@ pub(super) fn trim_history(store: &SqlcipherStore, keep: u32) -> Result<u64> {
 
     // A request row only exists to be joined by its executions. Once the
     // last execution for one is gone, its `request_json` is dead weight too.
+    tx.execute(
+        "DELETE FROM requests WHERE id NOT IN (SELECT DISTINCT request_id FROM executions)",
+        [],
+    )
+    .map_err(db_error)?;
+
+    tx.commit().map_err(db_error)?;
+    Ok(removed as u64)
+}
+
+pub(super) fn trim_history_older_than(
+    store: &SqlcipherStore,
+    cutoff: DateTime<Utc>,
+) -> Result<u64> {
+    let mut conn = store
+        .conn
+        .lock()
+        .map_err(|_| Error::Store("history lock poisoned".to_owned()))?;
+    let tx = conn.transaction().map_err(db_error)?;
+
+    // Retention is by age, not id: `received_at` is indexed, and an imported
+    // execution can carry a timestamp older than the one stored before it.
+    let removed = tx
+        .execute(
+            "DELETE FROM executions WHERE received_at < ?1",
+            params![cutoff.timestamp_millis()],
+        )
+        .map_err(db_error)?;
+
+    if removed == 0 {
+        tx.commit().map_err(db_error)?;
+        return Ok(0);
+    }
+
+    // `history_fts` is contentless, so it cannot `DELETE` the pruned rows.
+    // Rebuild it from what is left in the same transaction so the index tracks
+    // the trimmed history.
+    if store.fts {
+        rebuild_history_fts(&tx).map_err(db_error)?;
+    }
+
+    // A request row only exists to be joined by its executions. Once the last
+    // execution for one is gone, its `request_json` is dead weight too.
     tx.execute(
         "DELETE FROM requests WHERE id NOT IN (SELECT DISTINCT request_id FROM executions)",
         [],
