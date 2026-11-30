@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter};
 
-use super::schema::{rebuild_history_fts, CREATE_HISTORY_FTS};
+use super::schema::CREATE_HISTORY_FTS;
 use super::*;
 
 /// `executions.body_codec` values. `legacy` is a row whose body is still the
@@ -45,6 +45,78 @@ fn decode_body(
             .decode(&stored.body_b64)
             .map_err(|error| Error::Store(format!("stored response body: {error}"))),
     }
+}
+
+/// The searchable text of a body, or `None` when it is not text. Only the first
+/// [`MAX_INDEXED_BODY_BYTES`] are considered, ending on a character boundary, so
+/// a huge or binary body cannot bloat the index.
+fn body_text(bytes: &[u8]) -> Option<String> {
+    let cap = restbook_core::store::MAX_INDEXED_BODY_BYTES;
+    if bytes.len() <= cap {
+        return std::str::from_utf8(bytes).ok().map(str::to_owned);
+    }
+    let capped = &bytes[..cap];
+    let valid = std::str::from_utf8(capped)
+        .map(|_| capped.len())
+        .unwrap_or_else(|error| error.valid_up_to());
+    std::str::from_utf8(&capped[..valid])
+        .ok()
+        .map(str::to_owned)
+}
+
+/// Rebuild the contentless `history_fts` from the executions still in the table,
+/// decoding each stored body so its text is searchable. It cannot `DELETE`
+/// individual rows, so every mutation that removes history — retention, a
+/// single-send delete, a clear — drops and re-creates it inside the caller's
+/// transaction so the index can never outlive its rows.
+pub(super) fn rebuild_history_fts(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch("DROP TABLE IF EXISTS history_fts;")?;
+    tx.execute_batch(CREATE_HISTORY_FTS)?;
+
+    let mut statement = tx.prepare(
+        "SELECT e.id, r.url, r.method, r.name, e.response, e.body, e.body_codec, e.size_bytes
+         FROM executions e
+         JOIN requests r ON r.id = e.request_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, Option<Vec<u8>>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, i64>(7)?,
+        ))
+    })?;
+    let mut indexed = Vec::new();
+    for row in rows {
+        let (id, url, method, name, response_json, body, codec, size) = row?;
+        let stored: StoredResponse = match serde_json::from_str(&response_json) {
+            Ok(stored) => stored,
+            Err(_) => continue,
+        };
+        let text = decode_body(
+            &stored,
+            body,
+            codec.as_deref().unwrap_or(CODEC_LEGACY),
+            size.max(0) as u64,
+        )
+        .ok()
+        .and_then(|bytes| body_text(&bytes))
+        .unwrap_or_default();
+        indexed.push((id, url, method, name, text));
+    }
+    drop(statement);
+
+    let mut insert = tx.prepare(
+        "INSERT INTO history_fts(rowid, url, method, name, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for (id, url, method, name, text) in indexed {
+        insert.execute(params![id, url, method, name, text])?;
+    }
+    Ok(())
 }
 
 pub(super) fn append_history(store: &SqlcipherStore, entry: &HistoryEntry) -> Result<i64> {
@@ -133,14 +205,18 @@ pub(super) fn append_history(store: &SqlcipherStore, entry: &HistoryEntry) -> Re
     if store.fts {
         // The execution id is the rowid, which is the only identity a
         // contentless FTS5 table keeps. It is fresh from the insert above,
-        // so this can never hit an existing rowid.
+        // so this can never hit an existing rowid. The body's text joins the
+        // url, method, and name in the index; a binary body indexes as empty.
+        let text = body_text(entry.response.body.as_bytes()).unwrap_or_default();
         tx.execute(
-            "INSERT INTO history_fts(rowid, url, method, name) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO history_fts(rowid, url, method, name, body) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 execution_id,
                 entry.url,
                 entry.request.method.as_str(),
                 entry.request.name,
+                text,
             ],
         )
         .map_err(db_error)?;
@@ -597,10 +673,10 @@ fn search_history_fts(
 
     let mut sql = String::from(
         "SELECT e.id, r.method, r.url, e.status, e.received_at, e.size_bytes
-         FROM history_fts f
-         JOIN executions e ON e.id = f.rowid
+         FROM history_fts
+         JOIN executions e ON e.id = history_fts.rowid
          JOIN requests r ON r.id = e.request_id
-         WHERE f MATCH ?1",
+         WHERE history_fts MATCH ?1",
     );
     let mut values = vec![Value::Text(phrase)];
     let mut next = 1;

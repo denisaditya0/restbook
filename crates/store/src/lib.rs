@@ -292,6 +292,19 @@ pub(crate) fn owned_by(
         .collect()
 }
 
+/// Whether the body text (up to [`MAX_INDEXED_BODY_BYTES`]) contains `needle`,
+/// which the caller has already lowercased. Binary bodies are compared through
+/// a lossy decode, matching what the SQL store can index.
+pub(crate) fn body_matches(entry: &HistoryEntry, needle: &str) -> bool {
+    let bytes = entry.response.body.as_bytes();
+    let capped = &bytes[..bytes
+        .len()
+        .min(restbook_core::store::MAX_INDEXED_BODY_BYTES)];
+    String::from_utf8_lossy(capped)
+        .to_ascii_lowercase()
+        .contains(needle)
+}
+
 /// Move every entry owned by `from` to `to`, returning how many changed.
 pub(crate) fn reassign(entries: &mut [HistoryEntry], from: &Origin, to: &Origin) -> u64 {
     let mut moved = 0;
@@ -326,7 +339,8 @@ pub(crate) fn matching(
                     .method
                     .as_str()
                     .to_ascii_lowercase()
-                    .contains(&needle))
+                    .contains(&needle)
+                || body_matches(entry, &needle))
                 && filter.matches_entry(entry)
         })
         .take(limit as usize)
@@ -577,6 +591,26 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn search_matches_text_in_the_response_body() {
+        let store = MemoryStore::new();
+        let mut entry = entry();
+        entry.response.body = br#"{"note":"arctic quokka marker"}"#.to_vec().into();
+        store.append_history(&entry).unwrap();
+
+        // A word that appears only in the body is found.
+        let hits = store
+            .search_history("quokka", &HistoryFilter::default(), 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+
+        // A word nowhere in the entry finds nothing.
+        assert!(store
+            .search_history("gibberish", &HistoryFilter::default(), 10)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

@@ -512,6 +512,32 @@ fn a_body_over_the_cap_is_stored_truncated_and_marked() {
 }
 
 #[test]
+fn search_matches_text_in_the_response_body() {
+    let _guard = exclusive();
+    let dir = test_dir("restbook-sqlcipher-body-search-test");
+    let db = dir.join("history.db");
+    {
+        let store = open_test(&db).unwrap();
+        let mut entry = sample_entry();
+        entry.response.body = br#"{"note":"arctic quokka marker"}"#.to_vec().into();
+        store.append_history(&entry).unwrap();
+    }
+
+    // Reopened: the body text was indexed on insert and the index survived.
+    let store = open_test(&db).unwrap();
+    let hits = store
+        .search_history("quokka", &HistoryFilter::default(), 10)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(store
+        .search_history("gibberish", &HistoryFilter::default(), 10)
+        .unwrap()
+        .is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn filters_narrow_the_index_and_the_scan_alike() {
     let _guard = exclusive();
     let dir = test_dir("restbook-sqlcipher-filter-test");
