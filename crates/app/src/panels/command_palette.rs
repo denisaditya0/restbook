@@ -41,6 +41,8 @@ pub(crate) enum Command {
     ExportFile,
     CopyCurl,
     Snapshot,
+    /// Write a `{{chain:…}}` reference for a value an open response holds.
+    InsertFromResponse,
     FocusPanel(PanelName),
     ClosePanel(PanelName),
     ToggleEnvironment,
@@ -252,6 +254,7 @@ pub(crate) fn rows() -> Vec<Row> {
         Row::plain(Command::Snapshot, "Snapshot…")
             .in_menu(MenuSlot::App)
             .with_icon(IconName::Image),
+        Row::plain(Command::InsertFromResponse, "Insert from a response…").in_menu(MenuSlot::App),
         // One focus and one close per pane, so the fixed table stays flat and the
         // confirm index remains a plain position in this list.
         Row::plain(Command::FocusPanel(PanelName::History), "Focus history")

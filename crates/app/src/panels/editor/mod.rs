@@ -344,6 +344,18 @@ impl RequestEditor {
         self.url.read(cx).value().to_string()
     }
 
+    /// Insert text at the URL caret. The response picker writes a reference
+    /// here, where the user is already typing the query string.
+    pub(crate) fn insert_url(
+        &mut self,
+        text: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.url
+            .update(cx, |state, cx| state.insert(text, window, cx));
+    }
+
     /// Whether a stored request or URL is still waiting for the next render.
     /// While one is queued the widgets are the *previous* request, so folding
     /// them into the document would undo the adoption for a frame — and the
