@@ -178,8 +178,11 @@ RequestDef ──prepare(&VarContext)──► PreparedRequest ──Transport::
 2. resolve and validate each enabled header (`check_header` rejects `:` in a
    name and any `\r`/`\n` — request splitting is a bug, not a feature);
 3. resolve enabled params and append them to the query string;
-4. apply `Auth` (basic becomes `authorization: Basic base64(user:pass)`, bearer
-   and API keys follow the same seam);
+4. apply `Auth` — basic becomes `authorization: Basic base64(user:pass)`,
+   bearer and API keys follow the same seam, `Auth::Inherit` is resolved from the
+   `Inherited` argument (one level, and nothing when the request has no
+   collection), and OAuth 2.0 writes the bearer header from the `access_token`
+   the caller already fetched, because `prepare()` performs no I/O;
 5. encode the body: raw with a MIME, form-urlencoded pairs, multipart parts, or
    a file path.
 
@@ -331,10 +334,10 @@ Request, Live — and answers three questions:
   names stay literal and come back as `VarPreview { value: None }`.
 
 `crates/app/src/variables.rs` owns the state above the store: environments,
-globals, and the active selection. It pushes Global and Environment; nothing
-produces the Collection, Request, or Live layers yet, so they stay empty. Every
-mutation is store-first, mirroring the store's answer into memory only after it
-succeeds.
+globals, and the active selection. It pushes Global, the active tab's
+Collection, and the active Environment; the Request and Live layers have no
+producer, so they stay empty. Every mutation is store-first, mirroring the
+store's answer into memory only after it succeeds.
 
 The UI is two layers of the same design: the Environment pane edits the rows,
 and its inspector walks the live request (`reference_fields` / `references` in
@@ -345,12 +348,29 @@ helpers to disable Send and name what is missing before `prepare()` can fail.
 `ScopedVars::names()` returns every name in every non-empty layer, narrowest
 first then alphabetical, as `ResolvedVar { name, value, scope }` — so the
 completion list can say *where* a name comes from (and mask a secret value)
-rather than only its label. It only lists Global and Environment for the same
-reason the layers are empty: nothing produces the other three yet.
+rather than only its label. It lists Global, Collection, and Environment; the
+Request and Live layers have no producer.
 `crates/app/src/completion.rs::suggestions` is the one function both completion
 surfaces call; it appends `Generators::names()` after the variables, and skips
 variables entirely when the typed query starts with `$`, because a `$`-token can
 only ever be a generator.
+
+A `{{chain:…}}` token is not a scope. `VarContext::with_chain` carries the
+response values one send collected, keyed by the reference without its prefix
+(`login.token`), and `chain_reference` is the one parser both `resolve()` and the
+Send guard use. Because the prefix is dispatched before the scope lookup, a
+variable cannot shadow a chain reference — the same rule as a generator. The map
+is replaced wholesale per send and never persisted, and filling it is the
+caller's job: `prepare()` stays pure, so a request whose source response has not
+run fails with `Error::UnknownChain` and the `Unresolved` failure kind.
+
+`core::chain` is the half that does the I/O. `references()` finds the tokens in a
+request, `sources()` groups them by the request they name through a lookup the
+app supplies (a tree label, resolved in the sender's collection), and
+`resolve()` runs each source through `prepare` → `Transport`, then `value_at()`
+reads a dot path out of the JSON body. A source that fails is named
+(`login failed: …`), a missing path is `Unresolved` with the reason, and a
+cancel is distinct from a failure so a cancel stays silent.
 
 ### Generators
 
@@ -394,9 +414,9 @@ Add the file to `import/`, return a `BulkImport`, and declare the module in
 - do not touch the `Store` — the caller saves what came back;
 - report a bad item as `Skip { at, reason }`, and only refuse the whole file when
   there is nothing to import at all;
-- put a caveat on something that *did* import in `notes`, not in `skipped`. An
-  inherited auth with no collection (a single Bruno request file) is the
-  example: the request is there, but the user has to set its auth.
+- put a caveat on something that *did* import in `notes`, not in `skipped`: the
+  request is in the result and the note names the step the user still has to
+  take, where a skip means nothing landed.
 
 `ImportFormat::from_file_name` may only answer where the suffix is unambiguous.
 `.yml` is not: OpenAPI and a Bruno request are both YAML, so the name returns

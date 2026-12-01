@@ -43,7 +43,7 @@ planned; the dev-only ones never reach a release build.
 |---|---|---|
 | `bytes` | `Bytes`-backed request and response bodies, zero-copy chunks | B18 |
 | `encoding_rs` + `mime` | decode a `text/*` body by its `charset=`, not `from_utf8_lossy` | unassigned (response pane) |
-| `serde_path_to_error` | an import error names `resources[2].request.url`, not serde's bare type | 0.2.7 |
+| `serde_path_to_error` | an import error names `resources[2].request.url`, not serde's bare type | unassigned (import) |
 | `chacha20poly1305` + `base64` | an XChaCha20-Poly1305 envelope for `restbook.local.json` and for one shared value, text-encoded so it survives JSON | 0.3.2 |
 | `notify` | workspace file watch | B24 |
 | `insta`, `proptest`, `tempfile` (dev) | import snapshots, curl-tokenizer properties, real temp dirs | test only |
@@ -69,7 +69,7 @@ not do; the app's full directory tree is in
 |---|---|---|---|---|
 | `RequestDef`, `Method`, `Kv`, `Body`, `Auth` | `core` | `crates/core/src/` | `model.rs` | the unresolved request and every collection/environment shape |
 | `prepare()` → `PreparedRequest` | `core` | `crates/core/src/` | `prepare.rs` | pure fold: vars, query, auth, body encoding, URL validation |
-| `{{var}}` resolution | `core` | `crates/core/src/` | `template.rs`, `vars.rs` | placeholder substitution and the scope lookup |
+| `{{var}}` resolution | `core` | `crates/core/src/` | `template.rs`, `vars.rs` | placeholder substitution, the scope lookup, and the reserved `chain:` prefix |
 | `{{$…}}` generators | `core` | `crates/core/src/` | `generator.rs` | `$uuid`, `$timestamp`, `$random*`, expanded at send time |
 | `Transport` trait | `core` | `crates/core/src/` | `transport.rs` | the `Transport` / `CancelToken` / `Progress` contract |
 | `ReqwestTransport` | `transport` | `crates/transport/src/` | `lib.rs` | reqwest adapter, client cache, shared cookie jar, tokio runtime |

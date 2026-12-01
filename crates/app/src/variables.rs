@@ -9,9 +9,11 @@ use std::sync::Arc;
 
 use gpui_kit::{Context, EventEmitter};
 
-use restbook_core::{
-    Auth, Body, Environment, Kv, RequestDef, ResolvedVar, ScopedVars, Store, VarScope,
-};
+use restbook_core::{Environment, Kv, RequestDef, ResolvedVar, ScopedVars, Store, VarScope};
+
+/// The fields a `{{name}}` may sit in, defined once in `core` so the engine's
+/// `chain:` scan and the Send guard cannot disagree.
+pub(crate) use restbook_core::reference_fields;
 
 use crate::notice::Notice;
 
@@ -215,63 +217,11 @@ pub(crate) fn secret_of(variables: &Variables, name: &str, scope: Option<VarScop
     found.is_some_and(|kv| kv.secret)
 }
 
-/// Every string in a request that can carry a `{{name}}`, in the order the
-/// inspector walks them. Disabled rows are skipped, matching resolution.
-pub(crate) fn reference_fields(request: &RequestDef) -> Vec<String> {
-    let mut fields = vec![request.url.clone()];
-
-    for kv in request.params.iter().filter(|kv| kv.enabled) {
-        fields.push(kv.key.clone());
-        fields.push(kv.value.clone());
-    }
-    for kv in request.headers.iter().filter(|kv| kv.enabled) {
-        fields.push(kv.key.clone());
-        fields.push(kv.value.clone());
-    }
-    if let Body::Raw { text, .. } = &request.body {
-        fields.push(text.clone());
-    }
-    match &request.auth {
-        Auth::Basic { username, password } => {
-            fields.push(username.clone());
-            fields.push(password.clone());
-        }
-        Auth::Bearer { token } => fields.push(token.clone()),
-        Auth::ApiKey { name, value, .. } => {
-            fields.push(name.clone());
-            fields.push(value.clone());
-        }
-        // The token is resolved at send time, but every client setting may hold
-        // a `{{var}}` too; the redirect URI is the one that usually does.
-        Auth::OAuth2 {
-            config,
-            access_token,
-        } => {
-            for value in [
-                &config.client_id,
-                &config.client_secret,
-                &config.auth_url,
-                &config.token_url,
-                &config.redirect_uri,
-            ] {
-                fields.push(value.clone());
-            }
-            fields.extend(config.scopes.iter().cloned());
-            if let Some(token) = access_token {
-                fields.push(token.clone());
-            }
-        }
-        Auth::None | Auth::Inherit => {}
-    }
-
-    fields
-}
-
 /// The distinct `{{name}}`s a request references, first occurrence winning.
 ///
-/// `$`-prefixed tokens are generators, not scope lookups: `template` renders
-/// them through the generator at send time, so they can never be unresolved
-/// and must not be reported as names the inspector is missing.
+/// `$`-prefixed tokens are generators and `chain:`-prefixed ones are response
+/// values: `template` renders both at send time, so they can never be
+/// unresolved here and must not disable Send.
 pub(crate) fn references(request: &RequestDef) -> Vec<String> {
     // The parser is the one previews and sends use, so the two agree on what
     // counts as a variable (trimmed name, unterminated braces left literal).
@@ -280,7 +230,11 @@ pub(crate) fn references(request: &RequestDef) -> Vec<String> {
 
     for field in reference_fields(request) {
         for var in parser.preview(&field).vars {
-            if var.name.is_empty() || var.name.starts_with('$') || names.contains(&var.name) {
+            if var.name.is_empty()
+                || var.name.starts_with('$')
+                || restbook_core::chain_reference(&var.name).is_some()
+                || names.contains(&var.name)
+            {
                 continue;
             }
             names.push(var.name);
@@ -394,6 +348,15 @@ mod tests {
             Some("abc".into())
         );
         assert!(scoped.lookup("missing").is_none());
+    }
+
+    #[test]
+    fn a_chain_token_is_not_a_missing_variable() {
+        // The pre-flight fills it, so Send must stay enabled: only a scope name
+        // that nothing answers is a reason to refuse.
+        let mut request = RequestDef::new(Method::Get, "https://api.test/me");
+        request.headers = vec![var("Authorization", "Bearer {{chain:login.token}}")];
+        assert!(references(&request).is_empty());
     }
 
     #[test]

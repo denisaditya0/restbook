@@ -353,6 +353,7 @@ should not disappear when the user switches to Headers or Cookies.
 | Trigger | Effect | POV |
 |---|---|---|
 | Collection switcher → a collection | select it | Left dock |
+| Collection settings: Variables / Headers / Auth | edit the selected collection's variable rows (enabled, key, value, `secret`, reveal), its default headers, and its auth kind — the rows its saved requests inherit | Left dock |
 | `+` menu → Save request here / New Folder / New Collection | save the open request into the selection, or create a folder or collection there | Left dock |
 | `+` menu → Save request… / Import… / Export… | open the save dialog, the import picker, or the export picker | Left dock → Overlay |
 | Sort → Manual / Name A-Z / Name Z-A | re-sort the tree | Left dock |
@@ -385,13 +386,28 @@ Five tabs, from the `EditorTab` enum: **Params, Headers, Body, Auth, Settings**.
 | Tab | Controls |
 |---|---|
 | Params | key/value table (enabled toggle, remove, Add), `{{…}}` completion; a Table/Raw switch turns the rows into wire-form text |
-| Headers | key/value table |
+| Headers | key/value table; two collapsed groups beneath it list the collection's inherited headers, then the engine defaults, both read-only |
 | Body | kind strip: None / Raw / Form / Multipart / Binary; Raw has mime buttons + a code editor; Form has a Table/Raw switch; Multipart has a parts table with Choose… |
-| Auth | kind strip: None / Basic / Bearer / API key; API key has a "query string" checkbox |
+| Auth | kind strip: None / Inherit / Basic / Bearer / API key / OAuth 2.0; Inherit names the collection's auth, or says the collection sets none; API key has a "query string" checkbox; OAuth 2.0 picks a grant and carries the client, authorize, and token fields |
 | Settings | timeout, follow-redirects, insecure TLS |
 
 The table shows `RequestDef.params` only. A query string typed into the URL row
 is sent as-is and does not appear here; the two are not reconciled (3.12).
+
+Inherited rows are displayed, never copied: a row the request defines wins over
+the collection's header of the same name, which wins over an engine default, all
+case-insensitively, and `Inherit` resolves its auth from the request's collection
+at send time. An unfiled tab belongs to no collection, so it has nothing to
+inherit and `Inherit` sends no auth there.
+
+`{{chain:<request>.<path>}}` reads a value out of another saved request's
+response. Send on a request that carries one runs that source first — in the same
+tab, under the same spinner, and cancelling stops it — then prepares this request
+with the values it collected. The source is found by its tree label inside the
+sending request's own collection; a missing name or path fails before anything is
+sent and says what it could not find, and a source that fails names itself
+(`login failed: …`). History stores the resolved URL and the request as typed, and
+the source's own response is not recorded.
 
 The Send guard treats `{{$generator}}` differently from `{{name}}`: generators
 (`$randomInt`, `$uuid`) resolve at send time in `restbook_core::template`, so
@@ -413,7 +429,7 @@ with `window.defer`.
 | Keyboard shortcuts | `?`, palette `Keyboard shortcuts`, titlebar menu | centered dialog, 448px; one row per bound command | `Workspace::open_shortcuts` |
 | Save request | Save on an unbound tab, or Save As | centered dialog, 448px; a name and a searchable destination list of every collection and its folders, led by *New collection…*. The sidebar selection only pre-fills the picker, so a save needs no selection; with no collection at all the dialog opens ready to create one, and that confirm leaves both behind | `Workspace::open_save_dialog` |
 | Import destination | an import whose file holds at least one collection | centered dialog, 448px; a searchable destination list whose first entry is *New collection(s)* — the default — followed by every collection and folder. Choosing an existing place appends into it, and a request whose name is already a direct child there is reported, not overwritten | `Workspace::open_import_dialog` |
-| Import result | an import that landed something | centered dialog, 448px; counts, saved names, duplicates, every skipped item with its reason, and any notes (an imported row that needs attention, such as inherited auth) | `Workspace::open_import_report` |
+| Import result | an import that landed something | centered dialog, 448px; counts, saved names, duplicates, every skipped item with its reason, and any notes (an imported row the user still has to finish) | `Workspace::open_import_report` |
 | Export picker | `secondary-shift-e`, palette `Export…`, titlebar menu | centered dialog, 448px; scope, format, *Include secrets* | `Workspace::open_export_dialog` |
 | Snapshot | palette `Snapshot…`, titlebar menu, Response body toolbar | centered dialog, 448px; *Include secrets* off by default, *Copy image* and *Save PNG…* | `Workspace::open_snapshot_dialog` |
 | Delete confirmation | a row's trash button (Collections) or Delete (Environment) | centered **alert** dialog, 420px | `Workspace::open_delete_dialog` |

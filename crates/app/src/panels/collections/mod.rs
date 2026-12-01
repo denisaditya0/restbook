@@ -885,6 +885,41 @@ impl CollectionsPanel {
         tree::find_saved(&self.collections, id).map(|saved| saved.request.clone())
     }
 
+    /// The id of the collection a saved request lives in, so a `{{chain:…}}`
+    /// lookup can be scoped to the sender's own collection.
+    pub(crate) fn owner_collection(&self, node: &str) -> Option<String> {
+        tree::owner(&self.collections, node).map(|collection| collection.id.clone())
+    }
+
+    /// The saved request named `name`, with its collection's auth and headers so
+    /// a `{{chain:…}}` source sends what a manual send of it would.
+    ///
+    /// Scoped to `collection` when the sender has one — a label is not unique
+    /// across collections — and read in tree order otherwise.
+    pub(crate) fn saved_named(
+        &self,
+        name: &str,
+        collection: Option<&str>,
+    ) -> Option<(RequestDef, Auth, Vec<Kv>)> {
+        let saved = match collection {
+            Some(id) => self
+                .collections
+                .iter()
+                .find(|each| each.id == id)
+                .and_then(|each| tree::find_named(each, name)),
+            None => self
+                .collections
+                .iter()
+                .find_map(|each| tree::find_named(each, name)),
+        }?;
+        let owner = tree::owner(&self.collections, &saved.id)?;
+        Some((
+            saved.request.clone(),
+            owner.auth.clone(),
+            owner.headers.clone(),
+        ))
+    }
+
     /// The auth and headers a saved request inherits from its collection, keyed
     /// by the request's node id. `None` for an orphan or a draft: it has no
     /// collection to inherit from. Cloned because the caller prepares outside

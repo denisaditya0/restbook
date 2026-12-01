@@ -611,6 +611,30 @@ pub(super) fn find_saved<'a>(collections: &'a [Collection], id: &str) -> Option<
         .find_map(|collection| find_saved_in_items(&collection.items, id))
 }
 
+/// The first request in `collection` whose label is `name`, depth first.
+///
+/// A label is not an id: two rows may share one, and a rename does not change
+/// it, which is why a `{{chain:…}}` reference resolves through this and not
+/// through a node.
+pub(super) fn find_named<'a>(collection: &'a Collection, name: &str) -> Option<&'a SavedRequest> {
+    find_named_in_items(&collection.items, name)
+}
+
+fn find_named_in_items<'a>(items: &'a [CollectionItem], name: &str) -> Option<&'a SavedRequest> {
+    for item in items {
+        match item {
+            CollectionItem::Request(saved) if saved.name == name => return Some(saved),
+            CollectionItem::Request(_) => {}
+            CollectionItem::Folder(folder) => {
+                if let Some(found) = find_named_in_items(&folder.items, name) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn find_saved_in_items<'a>(items: &'a [CollectionItem], id: &str) -> Option<&'a SavedRequest> {
     for item in items {
         match item {
@@ -731,9 +755,9 @@ mod tests {
 
     use super::{
         default_destination, destination_of, destination_rows, display_name, filter_paths,
-        find_in_items_all, has_move_target, import_into, initial, insert_into, item_id, move_item,
-        move_to, node_name, owner, owner_collection, remove_item, rename_item, resolve_selection,
-        Destination, Selection, SortOrder,
+        find_in_items_all, find_named, has_move_target, import_into, initial, insert_into, item_id,
+        move_item, move_to, node_name, owner, owner_collection, remove_item, rename_item,
+        resolve_selection, Destination, Selection, SortOrder,
     };
 
     fn destination(collection: &str, folders: &[&str]) -> Destination {
@@ -782,6 +806,17 @@ mod tests {
             ],
             ..Collection::new("col-1", "Sample")
         }]
+    }
+
+    #[test]
+    fn a_request_is_found_by_its_label_at_any_depth() {
+        let tree = sample();
+
+        // `req-2` sits inside the folder; the label is the only thing a
+        // `{{chain:…}}` reference knows.
+        let found = find_named(&tree[0], "POST https://example.com/b").unwrap();
+        assert_eq!(found.id, "req-2");
+        assert!(find_named(&tree[0], "missing").is_none());
     }
 
     /// A 3,000-request tree is filtered in one pass. The bound is deliberately
