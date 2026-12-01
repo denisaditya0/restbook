@@ -5,6 +5,7 @@
 //! built here rather than by the dock so it stays typed (`workspace.request()`
 //! returns `Entity<RequestPanel>`); adding one is a name in [`PanelName`].
 
+mod chain_picker;
 mod chrome;
 mod delete;
 mod destination_picker;
@@ -195,6 +196,9 @@ pub(crate) struct Workspace {
     /// paths that have none, and a notification is window-level, so the message
     /// is parked here and `render` drains it.
     pending_notice: Option<chrome::Flash>,
+    /// The rows the *Insert from a response…* dialog lists, snapshotted when it
+    /// opens so the dialog renders from one read.
+    chain_picker_rows: Vec<chain_picker::ChainRow>,
     /// The window root's focus target: keyboard actions dispatched while no
     /// pane owns focus still reach the workspace's handlers.
     focus_handle: FocusHandle,
@@ -479,6 +483,7 @@ impl Workspace {
             draft_gen: 0,
             flash: None,
             pending_notice: None,
+            chain_picker_rows: Vec::new(),
             focus_handle: cx.focus_handle(),
             save_name,
             save_new_collection_name,
@@ -1059,6 +1064,7 @@ impl Workspace {
             Command::ImportFile => self.import_file(window, cx),
             Command::ExportFile => self.open_export_dialog(window, cx),
             Command::Snapshot => self.open_snapshot_dialog(window, cx),
+            Command::InsertFromResponse => self.open_chain_picker(window, cx),
             // Reveal first, then focus: History and Environment are not docked
             // by default, so focusing a pane no dock is showing would aim at
             // nothing. The centre panes are always mounted, so the reveal is a

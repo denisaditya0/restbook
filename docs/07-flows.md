@@ -248,6 +248,7 @@ the shortcuts sheet lists the rows with a binding.
 | Export… | `secondary-shift-e` | picker → `import::export` → save prompt → write the file | Overlay (dialog) + Chrome (notification) | `Workspace::open_export_dialog` |
 | Copy as cURL | `secondary-shift-c` | live `RequestDef` → `curl::to_curl` → clipboard | Window (any pane) | `Workspace::copy_curl` |
 | Snapshot… | — (menu and palette) | draw the current request and response as a PNG, then copy it or save it | Overlay (dialog) | `Workspace::open_snapshot_dialog` |
+| Insert from a response… | — (menu and palette) | list every scalar value an open response holds, then write a `{{chain:<request>.<path>}}` reference into the URL at the caret; with no open response it reports that a saved request has to be sent first | Overlay (dialog) | `Workspace::open_chain_picker` |
 | Focus history | — (palette only) | reveal **then** focus the History pane | Right dock | `run_command` |
 | Focus collections | — (palette only) | reveal **then** focus the Collections pane | Left dock | `run_command` |
 | Focus environment | — (palette only) | reveal **then** focus the Environment pane | Right dock | `run_command` |
@@ -432,6 +433,7 @@ with `window.defer`.
 | Import result | an import that landed something | centered dialog, 448px; counts, saved names, duplicates, every skipped item with its reason, and any notes (an imported row the user still has to finish) | `Workspace::open_import_report` |
 | Export picker | `secondary-shift-e`, palette `Export…`, titlebar menu | centered dialog, 448px; scope, format, *Include secrets* | `Workspace::open_export_dialog` |
 | Snapshot | palette `Snapshot…`, titlebar menu, Response body toolbar | centered dialog, 448px; *Include secrets* off by default, *Copy image* and *Save PNG…* | `Workspace::open_snapshot_dialog` |
+| Insert from a response | palette `Insert from a response…`, titlebar menu | centered dialog, 448px; one row per value an open saved response holds, the reference as its label and the current value in its tooltip, in a scrolling list; picking one writes the reference at the URL caret and closes | `Workspace::open_chain_picker` |
 | Delete confirmation | a row's trash button (Collections) or Delete (Environment) | centered **alert** dialog, 420px | `Workspace::open_delete_dialog` |
 | Move request | a saved request row's *Move to…* | centered dialog, 448px; the same searchable destination list the save dialog uses, with *Move* disabled while the choice is the request's current home | `Workspace::open_move_dialog` |
 | Update offer | the launch check finding a newer release that is not skipped | centered dialog, 448px; *Install now* / *Later* / *Skip this version* | `Workspace::open_update_offer_dialog` |

@@ -165,6 +165,44 @@ pub fn value_at(body: &[u8], path: &str) -> std::result::Result<String, String> 
     }
 }
 
+/// Every scalar leaf path in a JSON body, depth first, as `a.b.0.c`.
+///
+/// The picker lists these, and `value_at` reads them back, so the two cannot
+/// disagree about what a path is. A `null` is not a leaf: it has no value to
+/// put in a header, and `value_at` refuses it too.
+pub fn paths(body: &[u8]) -> std::result::Result<Vec<String>, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| "the response body is not JSON".to_owned())?;
+    let mut found = Vec::new();
+    walk(&value, "", &mut found);
+    Ok(found)
+}
+
+fn walk(value: &serde_json::Value, prefix: &str, found: &mut Vec<String>) {
+    let joined = |segment: &str| {
+        if prefix.is_empty() {
+            segment.to_owned()
+        } else {
+            format!("{prefix}.{segment}")
+        }
+    };
+
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                walk(child, &joined(key), found);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (index, child) in items.iter().enumerate() {
+                walk(child, &joined(&index.to_string()), found);
+            }
+        }
+        serde_json::Value::Null => {}
+        _ => found.push(prefix.to_owned()),
+    }
+}
+
 /// Run every source in order and collect the values the target asked for.
 ///
 /// The source responses are not returned: history records what the user sent,
@@ -345,6 +383,23 @@ mod tests {
         assert!(value_at(body, "obj.a.b")
             .unwrap_err()
             .contains("is not an object"));
+    }
+
+    #[test]
+    fn every_scalar_leaf_is_a_path_and_nothing_else_is() {
+        let body = br#"{"token":"abc","data":{"items":[{"id":1},{"id":2}]},"off":null}"#;
+
+        let mut paths = paths(body).unwrap();
+        paths.sort();
+        assert_eq!(paths, vec!["data.items.0.id", "data.items.1.id", "token"]);
+    }
+
+    #[test]
+    fn a_paths_and_a_value_at_agree() {
+        let body = br#"{"a":{"b":[true]}}"#;
+        let paths = paths(body).unwrap();
+        assert_eq!(paths, vec!["a.b.0"]);
+        assert_eq!(value_at(body, &paths[0]).unwrap(), "true");
     }
 
     fn source(values: Vec<(&str, &str)>) -> Source {

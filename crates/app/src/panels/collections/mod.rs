@@ -885,6 +885,12 @@ impl CollectionsPanel {
         tree::find_saved(&self.collections, id).map(|saved| saved.request.clone())
     }
 
+    /// The label a saved request shows in the tree, which is what a
+    /// `{{chain:…}}` reference spells.
+    pub(crate) fn saved_name(&self, node: &str) -> Option<String> {
+        tree::find_saved(&self.collections, node).map(|saved| saved.name.clone())
+    }
+
     /// The id of the collection a saved request lives in, so a `{{chain:…}}`
     /// lookup can be scoped to the sender's own collection.
     pub(crate) fn owner_collection(&self, node: &str) -> Option<String> {
