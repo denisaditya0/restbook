@@ -190,6 +190,9 @@ pub(crate) struct RequestPanel {
     /// selected from off-screen can be scrolled into view, instead of the strip
     /// leaving the active tab hidden when there are many.
     tabs_scroll: ScrollHandle,
+    /// The URL completion list's scrollport, so the arrow keys can keep the
+    /// selected row in view.
+    url_popup_scroll: ScrollHandle,
     /// The horizontal scroll of the editor's own tab strip (`Params | Headers …`).
     /// `TabBar` only keeps its tabs inside the band when it is given a bounded
     /// width and a handle to reveal a clicked tab into; left unbounded it lays
@@ -451,6 +454,7 @@ impl RequestPanel {
             pending_painted,
             url_popup: Autocomplete::default(),
             tabs_scroll: ScrollHandle::new(),
+            url_popup_scroll: ScrollHandle::new(),
             editor_tabs_scroll: ScrollHandle::new(),
             url_row_width: Rc::new(Cell::new(f32::INFINITY)),
             focus_handle: cx.focus_handle(),
@@ -673,9 +677,11 @@ impl RequestPanel {
 
         if next {
             self.url_popup.move_selection(1);
+            self.follow_url_selection();
             cx.notify();
         } else if previous {
             self.url_popup.move_selection(-1);
+            self.follow_url_selection();
             cx.notify();
         } else if key == "escape" {
             self.url_popup.close();
@@ -687,6 +693,15 @@ impl RequestPanel {
             // `InputState` binds `tab` to `IndentInline`; without this the
             // accept would be followed by the input indenting its own text.
             cx.stop_propagation();
+        }
+    }
+
+    /// Keep the selected row inside the popup's scrollport. The list is taller
+    /// than the popup on a long request, and without this the arrow keys walk the
+    /// selection out of view while the visible rows stay put.
+    fn follow_url_selection(&self) {
+        if let Some((_, selected)) = self.url_popup.visible() {
+            self.url_popup_scroll.scroll_to_item(selected);
         }
     }
 
@@ -1374,7 +1389,13 @@ impl RequestPanel {
                         .id("url-completions")
                         .occlude()
                         .max_h(px(240.))
-                        .overflow_y_scrollbar()
+                        // The hidden variant, like the tab strip: `track_scroll`
+                        // feeds the handle `scroll_to_item` drives, and
+                        // `overflow_y_scrollbar` wraps the list in a scroll area
+                        // that owns its own handle. The arrow keys follow the
+                        // selection through the one below.
+                        .overflow_y_scroll()
+                        .track_scroll(&self.url_popup_scroll)
                         .rounded_md()
                         .border_1()
                         .border_color(palette.border)

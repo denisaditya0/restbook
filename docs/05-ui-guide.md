@@ -841,7 +841,8 @@ surface:
   overflows; keep the hidden `overflow_*_scroll()` only where the wrapper would
   cap the content (the response body, which needs max-content width to scroll
   sideways — see the gotcha below) or take over a handle the caller drives (the
-  request tab strip's `scroll_to_item`). A `PopupMenu` whose rows come from user
+  request tab strip's `scroll_to_item`, and the URL completion list, whose arrow
+  keys have to keep the selected row in view). A `PopupMenu` whose rows come from user
   data — the collection switcher, the environment switcher — sets
   `.scrollable(true)`, because its default caps at half the window height and
   clips the rest; a fixed menu never needs it.
