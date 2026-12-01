@@ -237,6 +237,7 @@ fn scheme_name(auth: &Auth) -> &'static str {
         Auth::None => "no auth",
         Auth::Inherit => "inherited auth",
         Auth::Basic { .. } => "Basic auth",
+        Auth::Digest { .. } => "Digest auth",
         Auth::Bearer { .. } => "a bearer token",
         Auth::ApiKey { .. } => "an API key",
         Auth::OAuth2 { .. } => "OAuth 2.0",
@@ -577,7 +578,7 @@ impl CollectionsPanel {
         };
 
         let fields: Vec<AnyElement> = match settings.auth_kind {
-            AuthKind::Basic => vec![
+            AuthKind::Basic | AuthKind::Digest => vec![
                 field("Username", &settings.auth_a).into_any_element(),
                 field("Password", &settings.auth_b).into_any_element(),
             ],
@@ -613,6 +614,9 @@ impl CollectionsPanel {
         let hint = match settings.auth_kind {
             AuthKind::Basic => {
                 Some("Username and password, sent as an Authorization: Basic header.")
+            }
+            AuthKind::Digest => {
+                Some("Username and password, hashed against the server's 401 challenge.")
             }
             AuthKind::Bearer => Some("Token, sent as an Authorization: Bearer header."),
             AuthKind::ApiKey => Some(

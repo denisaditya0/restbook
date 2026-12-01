@@ -1,5 +1,5 @@
-//! The Auth tab: none, an inherited scheme, basic, bearer, an API key, or OAuth
-//! 2.0.
+//! The Auth tab: none, an inherited scheme, basic, digest, bearer, an API key,
+//! or OAuth 2.0.
 
 use gpui_kit::component::button::*;
 use gpui_kit::component::checkbox::Checkbox;
@@ -40,7 +40,7 @@ impl RequestEditor {
 
         let fields: Vec<AnyElement> = match self.auth_kind {
             AuthKind::None | AuthKind::Inherit => Vec::new(),
-            AuthKind::Basic => vec![
+            AuthKind::Basic | AuthKind::Digest => vec![
                 Input::new(&self.auth_a)
                     .id("auth-username")
                     .flex_1()
@@ -93,6 +93,9 @@ impl RequestEditor {
             AuthKind::Basic => {
                 Some("Username and password, sent as an Authorization: Basic header.")
             }
+            AuthKind::Digest => Some(
+                "Username and password, hashed against the server's 401 challenge; the password never goes on the wire.",
+            ),
             AuthKind::Bearer => Some("Token, sent as an Authorization: Bearer header."),
             AuthKind::ApiKey => Some(
                 "Header name and key value, sent as a header unless \"query string\" is checked.",
@@ -281,6 +284,10 @@ pub(crate) fn auth_from(kind: AuthKind, api_key_in_query: bool, first: &str, sec
             username: first.to_owned(),
             password: second.to_owned(),
         },
+        AuthKind::Digest => Auth::Digest {
+            username: first.to_owned(),
+            password: second.to_owned(),
+        },
         AuthKind::Bearer => Auth::Bearer {
             token: first.to_owned(),
         },
@@ -323,6 +330,7 @@ pub(crate) fn inherited_scheme(auth: &Auth) -> &'static str {
     match auth {
         Auth::None | Auth::Inherit => "no auth",
         Auth::Basic { .. } => "Basic auth",
+        Auth::Digest { .. } => "a Digest challenge",
         Auth::Bearer { .. } => "a Bearer token",
         Auth::ApiKey { .. } => "an API key",
         Auth::OAuth2 { .. } => "OAuth 2.0",
@@ -337,6 +345,9 @@ pub(crate) fn auth_fields(auth: &Auth) -> (AuthKind, String, String, bool) {
         Auth::Inherit => (AuthKind::Inherit, String::new(), String::new(), false),
         Auth::Basic { username, password } => {
             (AuthKind::Basic, username.clone(), password.clone(), false)
+        }
+        Auth::Digest { username, password } => {
+            (AuthKind::Digest, username.clone(), password.clone(), false)
         }
         Auth::Bearer { token } => (AuthKind::Bearer, token.clone(), String::new(), false),
         Auth::ApiKey {

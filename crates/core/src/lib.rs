@@ -9,6 +9,7 @@
 pub use chrono;
 
 pub mod chain;
+pub mod digest;
 pub mod error;
 pub mod generator;
 pub mod import;
@@ -25,6 +26,7 @@ pub mod testing;
 pub mod transport;
 pub mod vars;
 
+pub use digest::{Challenge, DigestCredentials};
 pub use error::{Error, Failure, FailureKind, Result};
 pub use generator::Generators;
 pub use model::{

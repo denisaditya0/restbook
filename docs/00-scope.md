@@ -23,8 +23,8 @@ its AGPL code is used (see the ledger).
 - URL bar, query-parameter table, `:path` variables
 - Headers table with per-row enable/disable
 - Bodies: none, raw (JSON/XML/text), form-urlencoded, multipart with files, binary
-- Auth: none, collection inherit, basic, bearer, API key (header or query),
-  OAuth 2.0 (PKCE + client credentials)
+- Auth: none, collection inherit, basic, digest, bearer, API key (header or
+  query), OAuth 2.0 (PKCE + client credentials)
 - Response: status, timing, size, pretty/raw body, headers, cookies
 - Environments, secret variables, `{{var}}` interpolation with scope precedence
 - Collections with nested folders and search

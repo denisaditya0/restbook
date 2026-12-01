@@ -491,6 +491,13 @@ fn auth_json(auth: &Auth) -> Option<Value> {
             "type": "bearer",
             "bearer": [{ "key": "token", "value": token }],
         })),
+        Auth::Digest { username, password } => Some(json!({
+            "type": "digest",
+            "digest": [
+                { "key": "username", "value": username },
+                { "key": "password", "value": password },
+            ],
+        })),
         Auth::ApiKey {
             name,
             value,

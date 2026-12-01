@@ -85,6 +85,7 @@ enum Sample {
     Cookies,
     Redirect,
     Echo,
+    Digest,
 }
 
 /// The one table: membership (404 and HEAD) and dispatch both read it.
@@ -115,6 +116,7 @@ const ROUTES: &[(&str, Sample)] = &[
     ("/cookies", Sample::Cookies),
     ("/redirect", Sample::Redirect),
     ("/echo", Sample::Echo),
+    ("/digest", Sample::Digest),
 ];
 
 fn sample(path: &str) -> Option<Sample> {
@@ -389,7 +391,57 @@ async fn handle(w: &mut OwnedWriteHalf, request: &Request) -> io::Result<Reply> 
             let body = echo_body(request);
             respond(w, 200, Some(JSON), &[], body.as_bytes()).await
         }
+        Sample::Digest => digest_route(w, request).await,
     }
+}
+
+/// `/digest` — a `401` Digest challenge, then the authenticated view.
+///
+/// Both nonce and realm are fixed so a client's answer is reproducible, and the
+/// credentials are `digest`/`secret`. Any other credentials keep getting the
+/// challenge, which is what a real server does for a bad password.
+const DIGEST_REALM: &str = "restbook";
+const DIGEST_NONCE: &str = "dcd98b7102dd2f0e8b11d0f600bfb0c093";
+const DIGEST_USER: &str = "digest";
+const DIGEST_PASSWORD: &str = "secret";
+
+fn digest_challenge() -> restbook_core::Challenge {
+    restbook_core::Challenge::parse(&format!(
+        "Digest realm=\"{DIGEST_REALM}\", qop=\"auth\", nonce=\"{DIGEST_NONCE}\", algorithm=MD5"
+    ))
+    .expect("the sample challenge parses")
+}
+
+async fn digest_route(w: &mut OwnedWriteHalf, request: &Request) -> io::Result<Reply> {
+    let challenge = digest_challenge();
+    let credentials = restbook_core::DigestCredentials {
+        username: DIGEST_USER.to_owned(),
+        password: DIGEST_PASSWORD.to_owned(),
+    };
+
+    let verified = request.header("authorization").is_some_and(|header| {
+        challenge
+            .verify(header, &request.method, &credentials, Some(&request.body))
+            .unwrap_or(false)
+    });
+
+    if !verified {
+        let extra = [(
+            "WWW-Authenticate".to_owned(),
+            format!(
+                "Digest realm=\"{DIGEST_REALM}\", qop=\"auth\", nonce=\"{DIGEST_NONCE}\", algorithm=MD5"
+            ),
+        )];
+        let body = r#"{"error":"digest required","user":"digest","password":"secret"}"#;
+        return respond(w, 401, Some(JSON), &extra, body.as_bytes()).await;
+    }
+
+    let body = format!(
+        "{{\"authenticated\":true,\"user\":{},\"path\":{}}}",
+        json_string(&credentials.username),
+        json_string(&request.path)
+    );
+    respond(w, 200, Some(JSON), &[], body.as_bytes()).await
 }
 
 /// `/body?kb=<n>` — the size is the point, so a bad value is a 400.

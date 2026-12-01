@@ -186,6 +186,11 @@ RequestDef ──prepare(&VarContext)──► PreparedRequest ──Transport::
 5. encode the body: raw with a MIME, form-urlencoded pairs, multipart parts, or
    a file path.
 
+Digest is the exception to step 4: it writes no header, because the response is
+hashed with a nonce only the server knows. `prepare()` fills
+`PreparedRequest::digest` and the transport answers the `401` challenge once,
+through `core::digest`.
+
 Unknown variables are an error, not an empty string. A silently blank URL or
 credential is worse than a visible failure; the UI relies on this.
 

@@ -9,6 +9,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use url::Url;
 
+use crate::digest::DigestCredentials;
 use crate::error::{Error, Result};
 use crate::generator::Generators;
 use crate::model::{ApiKeyLocation, Auth, Body, Kv, Method, RequestDef};
@@ -23,6 +24,10 @@ pub struct PreparedRequest {
     pub timeout_ms: Option<u64>,
     pub follow_redirects: bool,
     pub insecure: bool,
+    /// Credentials for a `401` challenge round-trip, set only by
+    /// [`Auth::Digest`]. The transport answers the challenge; `prepare()` cannot,
+    /// because the nonce comes from the server.
+    pub digest: Option<DigestCredentials>,
 }
 
 #[derive(Debug, Clone)]
@@ -138,7 +143,7 @@ pub fn prepare_with(
         ));
     }
 
-    apply_auth(
+    let digest = apply_auth(
         &request.auth,
         inherited.auth,
         ctx,
@@ -162,6 +167,7 @@ pub fn prepare_with(
         timeout_ms: request.timeout_ms,
         follow_redirects: request.follow_redirects.unwrap_or(true),
         insecure: request.insecure,
+        digest,
     })
 }
 
@@ -172,7 +178,7 @@ fn apply_auth(
     generators: &Generators,
     headers: &mut Vec<(String, String)>,
     query: &mut Vec<(String, String)>,
-) -> Result<()> {
+) -> Result<Option<DigestCredentials>> {
     match auth {
         Auth::None => {}
         Auth::Inherit => {
@@ -180,7 +186,7 @@ fn apply_auth(
             // request with no collection sends no auth.
             match inherited {
                 Some(auth) if !matches!(auth, Auth::Inherit) => {
-                    apply_auth(auth, None, ctx, generators, headers, query)?;
+                    return apply_auth(auth, None, ctx, generators, headers, query);
                 }
                 _ => {}
             }
@@ -190,6 +196,14 @@ fn apply_auth(
             let password = resolve_with(password, ctx, generators)?;
             let encoded = BASE64.encode(format!("{username}:{password}"));
             headers.push(("authorization".to_owned(), format!("Basic {encoded}")));
+        }
+        Auth::Digest { username, password } => {
+            // No header yet: the response is hashed with the server's nonce, so
+            // the transport sends these credentials on the challenge instead.
+            return Ok(Some(DigestCredentials {
+                username: resolve_with(username, ctx, generators)?,
+                password: resolve_with(password, ctx, generators)?,
+            }));
         }
         Auth::Bearer { token } => {
             headers.push((
@@ -224,7 +238,7 @@ fn apply_auth(
             ));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn prepare_body(body: &Body, ctx: &VarContext, generators: &Generators) -> Result<PreparedBody> {

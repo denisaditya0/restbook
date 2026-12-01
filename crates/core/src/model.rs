@@ -183,6 +183,12 @@ pub enum Auth {
     Bearer {
         token: String,
     },
+    /// Answer a `401` challenge, hashed with the nonce the server chose. The
+    /// transport computes the response, because `prepare()` never sees one.
+    Digest {
+        username: String,
+        password: String,
+    },
     ApiKey {
         name: String,
         value: String,

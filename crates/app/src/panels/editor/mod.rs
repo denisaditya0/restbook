@@ -38,8 +38,15 @@ const METHODS: [Method; 7] = [
     Method::Options,
 ];
 
-pub(crate) const AUTH_LABELS: [&str; 6] =
-    ["None", "Inherit", "Basic", "Bearer", "API key", "OAuth 2.0"];
+pub(crate) const AUTH_LABELS: [&str; 7] = [
+    "None",
+    "Inherit",
+    "Basic",
+    "Digest",
+    "Bearer",
+    "API key",
+    "OAuth 2.0",
+];
 
 /// Which editor tab is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,16 +99,18 @@ pub(crate) enum AuthKind {
     /// sits in a collection; the model carries the state already.
     Inherit,
     Basic,
+    Digest,
     Bearer,
     ApiKey,
     OAuth2,
 }
 
 /// Same order as [`AUTH_LABELS`].
-pub(crate) const ALL_AUTH_KINDS: [AuthKind; 6] = [
+pub(crate) const ALL_AUTH_KINDS: [AuthKind; 7] = [
     AuthKind::None,
     AuthKind::Inherit,
     AuthKind::Basic,
+    AuthKind::Digest,
     AuthKind::Bearer,
     AuthKind::ApiKey,
     AuthKind::OAuth2,

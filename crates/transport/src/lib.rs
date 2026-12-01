@@ -436,6 +436,8 @@ async fn run(
     let sent_total = body_len(&body);
     // A redirect that drops the body must not resend it on a later hop.
     let mut body_dropped = false;
+    // One challenge round trip per send: a second 401 is the server's answer.
+    let mut digest_attempts = 0;
     let mut redirects: Vec<RedirectHop> = Vec::new();
     let started = Instant::now();
 
@@ -520,6 +522,47 @@ async fn run(
 
                 url = next;
                 continue;
+            }
+        }
+
+        // A Digest challenge is answered once, and only with credentials the
+        // request already carried: the response is hashed with the server's
+        // nonce, so the header cannot exist before the first reply.
+        if status == 401 && digest_attempts == 0 {
+            if let Some(credentials) = &request.digest {
+                let challenge = response
+                    .headers()
+                    .get_all(reqwest::header::WWW_AUTHENTICATE)
+                    .iter()
+                    .filter_map(|value| value.to_str().ok())
+                    .find_map(restbook_core::digest::Challenge::parse);
+
+                if let Some(challenge) = challenge {
+                    // `auth-int` hashes the body, which a streamed upload does
+                    // not hold in memory; `respond` says so rather than
+                    // hashing nothing.
+                    let body_bytes = match &body {
+                        PreparedBody::None => Some(Vec::new()),
+                        PreparedBody::Bytes { data, .. } => Some(data.clone()),
+                        _ => None,
+                    };
+                    // The request-target, not the absolute URL: the same value
+                    // the client put on the request line.
+                    let target = match url.query() {
+                        Some(query) => format!("{}?{query}", url.path()),
+                        None => url.path().to_owned(),
+                    };
+                    let header = challenge.respond(
+                        credentials,
+                        method.as_str(),
+                        &target,
+                        body_bytes.as_deref(),
+                    )?;
+                    digest_attempts += 1;
+                    headers.retain(|(key, _)| !key.eq_ignore_ascii_case("authorization"));
+                    headers.push(("authorization".to_owned(), header));
+                    continue;
+                }
             }
         }
 
