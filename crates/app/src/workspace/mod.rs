@@ -230,6 +230,9 @@ pub(crate) struct Workspace {
     import_busy: bool,
     /// The Collections pane asked to export. Same deferral as `pending_import`.
     pending_export: bool,
+    /// The URL completion list asked for the response picker. Same deferral as
+    /// `pending_import`: the event carries no window.
+    pending_chain_picker: bool,
     /// The export picker's choices. Rebuilt each time the dialog opens so
     /// "include secrets" is always off and a stale scope cannot leak a file.
     pub(crate) export_state: ExportState,
@@ -494,6 +497,7 @@ impl Workspace {
             import_pending: None,
             import_busy: false,
             pending_export: false,
+            pending_chain_picker: false,
             export_state: ExportState::default(),
             pending_history: false,
             pending_snapshot: false,
@@ -601,6 +605,10 @@ impl Workspace {
                 }
                 RequestEvent::PasteUrl => this.paste_url(cx),
                 RequestEvent::CopyCurl => this.copy_curl(cx),
+                RequestEvent::InsertFromResponse => {
+                    this.pending_chain_picker = true;
+                    cx.notify();
+                }
                 RequestEvent::FetchToken(config) => this.fetch_token(config.clone(), cx),
             }
         })
@@ -1289,6 +1297,13 @@ impl Render for Workspace {
             let this = cx.entity();
             window.defer(cx, move |window, cx| {
                 this.update(cx, |workspace, cx| workspace.open_export_dialog(window, cx));
+            });
+        }
+
+        if std::mem::take(&mut self.pending_chain_picker) {
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |workspace, cx| workspace.open_chain_picker(window, cx));
             });
         }
 
