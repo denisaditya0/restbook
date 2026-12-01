@@ -10,6 +10,9 @@ pub enum Error {
     #[error("unknown generator `{{{{{0}}}}}`")]
     UnknownGenerator(String),
 
+    #[error("no response value for `{{{{chain:{0}}}}}`")]
+    UnknownChain(String),
+
     #[error("invalid url: {0}")]
     InvalidUrl(String),
 
@@ -108,7 +111,9 @@ impl Failure {
 impl Error {
     pub fn failure_kind(&self) -> FailureKind {
         match self {
-            Error::UnknownVariable(_) | Error::UnknownGenerator(_) => FailureKind::Unresolved,
+            Error::UnknownVariable(_) | Error::UnknownGenerator(_) | Error::UnknownChain(_) => {
+                FailureKind::Unresolved
+            }
             Error::InvalidUrl(_) => FailureKind::InvalidUrl,
             Error::Tls(_) => FailureKind::Tls,
             Error::Proxy(_) => FailureKind::Proxy,
@@ -139,6 +144,16 @@ mod tests {
         // The message is rendered next to the field that failed, so it quotes
         // what the user typed rather than a single brace pair.
         assert_eq!(error.to_string(), "unknown variable `{{missing}}`");
+        assert_eq!(error.failure_kind(), FailureKind::Unresolved);
+    }
+
+    #[test]
+    fn a_chain_error_names_its_source_and_is_unresolved() {
+        let error = Error::UnknownChain("login.token".to_owned());
+        assert_eq!(
+            error.to_string(),
+            "no response value for `{{chain:login.token}}`"
+        );
         assert_eq!(error.failure_kind(), FailureKind::Unresolved);
     }
 

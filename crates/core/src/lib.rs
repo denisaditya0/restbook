@@ -8,6 +8,7 @@
 // trait's retention method without each taking a direct `chrono` dependency.
 pub use chrono;
 
+pub mod chain;
 pub mod error;
 pub mod generator;
 pub mod import;
@@ -40,7 +41,7 @@ pub use prepare::{
 pub use store::{
     Draft, HistoryCursor, HistoryEntry, HistoryFilter, HistoryHit, HistoryStats, Origin, Store,
 };
-pub use template::{resolve, VarContext};
+pub use template::{chain_reference, reference_fields, resolve, VarContext};
 pub use testing::FakeTransport;
 pub use transport::{CancelToken, Progress, ProgressSnapshot, Transport};
 pub use vars::{Preview, ResolvedVar, ScopedVars, VarPreview, VarScope};

@@ -10,8 +10,8 @@ use std::sync::Arc;
 use gpui_kit::*;
 
 use restbook_core::{
-    prepare, Auth, CancelToken, Error, Failure, HistoryEntry, Inherited, OAuthConfig, OAuthGrant,
-    OAuthTransport, Origin, Progress, Store, Transport,
+    prepare, Auth, CancelToken, Error, Failure, FailureKind, HistoryEntry, Inherited, OAuthConfig,
+    OAuthGrant, OAuthTransport, Origin, Progress, Store, Transport,
 };
 
 use crate::workspace::{TabId, Workspace};
@@ -163,46 +163,92 @@ impl Workspace {
         let scopes = self.variables.read(cx).scoped(&request);
         // A saved request inherits its collection's auth and headers; a draft or
         // standalone request has no owner and inherits nothing.
-        let inherited_owner = self
+        let owner_node = self
             .tabs
             .position(send_id)
-            .and_then(|index| self.tabs[index].node.clone())
-            .and_then(|node| self.panes.collections.read(cx).inherited_for(&node));
-        let inherited = match &inherited_owner {
-            Some((auth, headers)) => Inherited {
-                auth: Some(auth),
-                headers: headers.as_slice(),
-            },
-            None => Inherited::default(),
-        };
-        let prepared = match prepare(&request, &scopes.context(), inherited) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                document.update(cx, |document, cx| {
-                    document.fail_without_sending(scrub_failure(error.failure()));
-                    cx.notify();
-                });
-                return;
+            .and_then(|index| self.tabs[index].node.clone());
+        let inherited_owner = owner_node
+            .as_deref()
+            .and_then(|node| self.panes.collections.read(cx).inherited_for(node));
+        // A `{{chain:…}}` reference reads another request's response, so those
+        // sources have to run before this one can be prepared. Everything else
+        // prepares here, on the UI thread, so a bad URL never shows a spinner.
+        let references = restbook_core::chain::references(&request);
+        let sources = if references.is_empty() {
+            Vec::new()
+        } else {
+            // A chain names a request by its label, so the lookup is scoped to
+            // the sender's collection: two collections may reuse a label.
+            let found = {
+                let collections = self.panes.collections.read(cx);
+                let collection = owner_node
+                    .as_deref()
+                    .and_then(|node| collections.owner_collection(node));
+                restbook_core::chain::sources(&references, |name| {
+                    collections.saved_named(name, collection.as_deref())
+                })
+            };
+            match found {
+                Ok(sources) => sources,
+                Err(missing) => {
+                    document.update(cx, |document, cx| {
+                        document.fail_without_sending(missing_chain(missing));
+                        cx.notify();
+                    });
+                    return;
+                }
             }
         };
 
         let cancel = CancelToken::new();
         let progress = Progress::new();
-        let sent_url = prepared.url.to_string();
+        let prepared = if sources.is_empty() {
+            let inherited = match &inherited_owner {
+                Some((auth, headers)) => Inherited {
+                    auth: Some(auth),
+                    headers: headers.as_slice(),
+                },
+                None => Inherited::default(),
+            };
+            let prepared = match prepare(&request, &scopes.context(), inherited) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    document.update(cx, |document, cx| {
+                        document.fail_without_sending(scrub_failure(error.failure()));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            document.update(cx, |document, cx| {
+                document.begin_send(
+                    cancel.clone(),
+                    progress.snapshot(),
+                    prepared.url.to_string(),
+                );
+                cx.notify();
+            });
+            Some(prepared)
+        } else {
+            // The pre-flight is part of this send: the spinner and the clock
+            // start now, and the same cancel token stops it.
+            document.update(cx, |document, cx| {
+                document.begin_send(cancel.clone(), progress.snapshot(), request.url.clone());
+                cx.notify();
+            });
+            None
+        };
+        let shown_url = prepared
+            .as_ref()
+            .map(|prepared| prepared.url.to_string())
+            .unwrap_or_else(|| request.url.clone());
         log::debug!(
             target: "restbook_app::send",
             "{} {} (environment: {})",
             request.method,
-            crate::logging::redact_url(&sent_url),
-            self.variables
-                .read(cx)
-                .active()
-                .unwrap_or("none"),
+            crate::logging::redact_url(&shown_url),
+            self.variables.read(cx).active().unwrap_or("none"),
         );
-        document.update(cx, |document, cx| {
-            document.begin_send(cancel.clone(), progress.snapshot(), sent_url.clone());
-            cx.notify();
-        });
 
         let transport = self.transport.clone();
         let store: Arc<dyn Store> = self.store.clone();
@@ -220,6 +266,7 @@ impl Workspace {
         // tabs' disabled Send appear before the first tick.
         self.push_tabs(cx);
         let watcher_document = document.clone();
+        let scopes_context = scopes.context();
 
         cx.spawn(async move |this, cx| {
             // Poll the sink while the request runs so the document always holds
@@ -255,6 +302,70 @@ impl Workspace {
             })
             .detach();
 
+            // A chain pre-flight runs here, before the target is prepared. The
+            // watcher above is already ticking, so the spinner moves while the
+            // sources are on the wire.
+            let prepared = match prepared {
+                Some(prepared) => prepared,
+                None => {
+                    let values = match restbook_core::chain::resolve(
+                        transport.as_ref(),
+                        &scopes_context,
+                        sources,
+                        cancel.clone(),
+                    )
+                    .await
+                    {
+                        Ok(values) => values,
+                        Err(restbook_core::chain::Unresolved::Cancelled) => {
+                            done.store(true, Ordering::Relaxed);
+                            this.update(cx, |this, cx| {
+                                this.end_send_early(send_id, &document, None, cx)
+                            })
+                            .ok();
+                            return;
+                        }
+                        Err(restbook_core::chain::Unresolved::Failed(failure)) => {
+                            done.store(true, Ordering::Relaxed);
+                            log::error!(target: "restbook_app::send", "chain: {}", failure.message);
+                            this.update(cx, |this, cx| {
+                                this.end_send_early(
+                                    send_id,
+                                    &document,
+                                    Some(scrub_failure(failure)),
+                                    cx,
+                                )
+                            })
+                            .ok();
+                            return;
+                        }
+                    };
+                    let inherited = match &inherited_owner {
+                        Some((auth, headers)) => Inherited {
+                            auth: Some(auth),
+                            headers: headers.as_slice(),
+                        },
+                        None => Inherited::default(),
+                    };
+                    match prepare(&request, &scopes_context.with_chain(values), inherited) {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            done.store(true, Ordering::Relaxed);
+                            this.update(cx, |this, cx| {
+                                this.end_send_early(
+                                    send_id,
+                                    &document,
+                                    Some(scrub_failure(error.failure())),
+                                    cx,
+                                )
+                            })
+                            .ok();
+                            return;
+                        }
+                    }
+                }
+            };
+            let sent_url = prepared.url.to_string();
             let request_started = std::time::Instant::now();
             let response = match transport
                 .execute_with_progress(prepared, cancel, progress)
@@ -286,20 +397,10 @@ impl Workspace {
                             "failure update entered {}ms after transport returned",
                             queued_at.elapsed().as_millis(),
                         );
-                        // The transfer is over, whichever tab is on screen.
-                        if this.sending == Some(send_id) {
-                            this.sending = None;
-                        }
-                        // The failure lands in the tab that sent it, whichever
-                        // tab is on screen now.
-                        document.update(cx, |document, cx| {
-                            // Frozen first: the summary must keep the bytes that
-                            // did arrive before the request was cancelled or died.
-                            document.finish_send(canceled);
-                            document.error = failure;
-                            cx.notify();
-                        });
-                        this.push_tabs(cx);
+                        // The transfer is over, whichever tab is on screen, and
+                        // the failure lands in the tab that sent it; the frozen
+                        // summary keeps the bytes that did arrive.
+                        this.end_send_early(send_id, &document, failure, cx);
                     })
                     .ok();
                     log::debug!(
@@ -407,6 +508,44 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    /// End a send before a response arrived: clear the in-flight marker and give
+    /// the tab's document the failure, or a cancel when there is none. A cancel
+    /// and a failure both keep the frozen summary; a response never landed, so
+    /// the URL the spinner drew stays as it was.
+    fn end_send_early(
+        &mut self,
+        send_id: TabId,
+        document: &Entity<crate::document::Document>,
+        failure: Option<Failure>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sending == Some(send_id) {
+            self.sending = None;
+        }
+        document.update(cx, |document, cx| {
+            document.finish_send(failure.is_none());
+            document.error = failure;
+            cx.notify();
+        });
+        self.push_tabs(cx);
+    }
+}
+
+/// A reference that names nothing, as the response pane words it.
+fn missing_chain(missing: restbook_core::chain::Missing) -> Failure {
+    use restbook_core::chain::Missing;
+
+    match missing {
+        Missing::NoSource(name) => Failure::new(
+            FailureKind::Unresolved,
+            format!("no saved request named `{name}`, which `{{{{chain:{name}}}}}` needs"),
+        ),
+        Missing::Malformed(reference) => Failure::new(
+            FailureKind::Unresolved,
+            format!("`{{{{chain:{reference}}}}}` needs a path, like `{{{{chain:login.token}}}}`"),
+        ),
     }
 }
 
