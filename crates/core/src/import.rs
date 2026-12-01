@@ -4,6 +4,8 @@
 //! forgiving where a format is sloppy: a bad item is a [`Skip`], not a failed
 //! file. Nothing reads cookies, secrets, or the network, and an import never
 //! overwrites an existing collection or environment — it reports the collision.
+//! The one exception is [`openapi::reimport`], which an explicit re-import calls
+//! to apply a document over the collection it already created.
 
 use serde::{Deserialize, Serialize};
 

@@ -5,6 +5,8 @@
 //! required query rows, a body with the first media type's required properties.
 //! JSON and YAML are read; only 3.x, and 2.0 (Swagger) is refused by name.
 
+use std::collections::BTreeMap;
+
 use serde_json::{json, Map, Value};
 
 use super::{BulkImport, Skip};
@@ -23,10 +25,283 @@ const OPERATIONS: [(&str, Method); 7] = [
     ("options", Method::Options),
 ];
 
+/// What re-importing a document over an existing collection does.
+#[derive(Debug, Clone)]
+pub struct Reimport {
+    /// The collection with the document applied, under the same id and settings.
+    pub collection: Collection,
+    /// One entry per operation the document added or filled.
+    pub changes: Vec<Change>,
+    /// Operations the document described and this build could not turn into a
+    /// request, exactly as [`parse`] reports them.
+    pub skipped: Vec<Skip>,
+}
+
+/// One operation a re-import touched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub method: Method,
+    /// The document's path, which is how the operation was matched.
+    pub path: String,
+    /// The request's name after the merge.
+    pub name: String,
+    pub kind: ChangeKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeKind {
+    /// The collection had no request for this method and path.
+    Added,
+    /// The request was there and parts the document supplies were missing.
+    Updated(Vec<Filled>),
+}
+
+/// The part of a request a re-import filled in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filled {
+    Params,
+    Body,
+}
+
 /// Read an OpenAPI 3 document (JSON or YAML) into one collection.
 ///
 /// `fallback_name` names the collection when `info.title` is missing.
 pub fn parse(text: &str, fallback_name: &str) -> crate::Result<BulkImport> {
+    let (document, host) = document_and_host(text)?;
+
+    let mut result = BulkImport::default();
+    let mut collection = Collection::new(
+        new_id(),
+        document
+            .pointer("/info/title")
+            .and_then(Value::as_str)
+            .unwrap_or(fallback_name),
+    );
+
+    if document.get("paths").and_then(Value::as_object).is_none() {
+        result.skipped.push(Skip {
+            at: collection.name.clone(),
+            reason: "no paths".to_owned(),
+        });
+        return Ok(result);
+    }
+
+    // A folder per path, in the order the paths first appear, because that is the
+    // order a reader of the document expects to see them in.
+    let mut folders: Vec<Folder> = Vec::new();
+    let mut by_path: BTreeMap<String, usize> = BTreeMap::new();
+    for operation in generated(&document, &host, &mut result.skipped) {
+        let index = *by_path.entry(operation.path.clone()).or_insert_with(|| {
+            folders.push(Folder {
+                id: new_id(),
+                name: operation.path.clone(),
+                items: Vec::new(),
+            });
+            folders.len() - 1
+        });
+        folders[index]
+            .items
+            .push(CollectionItem::Request(SavedRequest {
+                id: new_id(),
+                name: operation.name,
+                request: operation.request,
+            }));
+    }
+    collection.items = folders.into_iter().map(CollectionItem::Folder).collect();
+
+    if collection.items.is_empty() {
+        result.skipped.push(Skip {
+            at: collection.name,
+            reason: "no operations".to_owned(),
+        });
+        return Ok(result);
+    }
+
+    result.collections.push(collection);
+    Ok(result)
+}
+
+/// Apply a document over `existing`, updating operations in place.
+///
+/// An operation is matched by method and path, and only what the user does not
+/// own is touched: a required query row or a body that is missing. A name, an
+/// auth setting, a timeout, a row the request already has (whatever its value),
+/// and a request the document no longer describes are left alone: a re-import
+/// adds and fills, it never deletes and never overwrites a value.
+pub fn reimport(text: &str, existing: &Collection) -> crate::Result<Reimport> {
+    let (document, host) = document_and_host(text)?;
+    let mut result = Reimport {
+        collection: existing.clone(),
+        changes: Vec::new(),
+        skipped: Vec::new(),
+    };
+
+    if document.get("paths").and_then(Value::as_object).is_none() {
+        result.skipped.push(Skip {
+            at: existing.name.clone(),
+            reason: "no paths".to_owned(),
+        });
+        return Ok(result);
+    }
+
+    // One pass over the collection, so a document with thousands of operations
+    // does not scan the tree once per operation.
+    let mut stored = BTreeMap::new();
+    index_requests(&result.collection.items, &mut Vec::new(), &mut stored);
+
+    for operation in generated(&document, &host, &mut result.skipped) {
+        let method = operation.request.method;
+        // The document's path is relative to its server, and the server may
+        // carry a base path (`https://api/v1`). Accept the path with that base
+        // and without it, because a workspace that templates its host
+        // (`{{base}}/projects`) cannot be matched any other way.
+        let keys = [
+            path_key(&format!("{host}{}", operation.path)),
+            path_key(&operation.path),
+        ];
+        let found = keys.iter().find_map(|key| {
+            stored
+                .get_mut(&(method.as_str().to_owned(), key.clone()))
+                .and_then(|positions| (!positions.is_empty()).then(|| positions.remove(0)))
+        });
+
+        match found.and_then(|position| request_at(&mut result.collection.items, &position)) {
+            Some(saved) => {
+                let filled = fill(&mut saved.request, &operation.request);
+                if !filled.is_empty() {
+                    result.changes.push(Change {
+                        method,
+                        path: operation.path,
+                        name: saved.name.clone(),
+                        kind: ChangeKind::Updated(filled),
+                    });
+                }
+            }
+            None => {
+                result.changes.push(Change {
+                    method,
+                    path: operation.path.clone(),
+                    name: operation.name.clone(),
+                    kind: ChangeKind::Added,
+                });
+                add_request(&mut result.collection, operation);
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+/// Fill the parts of `stored` the document supplies and the request lacks.
+///
+/// A row is matched by key, so an existing row keeps its value and its `secret`
+/// flag: that value is the user's. A body is added only when there is none, so a
+/// body the user wrote is never replaced by the document's skeleton.
+fn fill(stored: &mut RequestDef, from_document: &RequestDef) -> Vec<Filled> {
+    let mut filled = Vec::new();
+    let mut added = false;
+    for row in &from_document.params {
+        if stored.params.iter().any(|existing| existing.key == row.key) {
+            continue;
+        }
+        stored.params.push(row.clone());
+        added = true;
+    }
+    if added {
+        filled.push(Filled::Params);
+    }
+    if matches!(stored.body, Body::None) && !matches!(from_document.body, Body::None) {
+        stored.body = from_document.body.clone();
+        filled.push(Filled::Body);
+    }
+    filled
+}
+
+/// Where one request sits in the tree: the index to take at each level.
+type Position = Vec<usize>;
+
+/// Record every request under the key a document would match it by: its method
+/// and the path of its URL.
+fn index_requests(
+    items: &[CollectionItem],
+    trail: &mut Position,
+    into: &mut BTreeMap<(String, String), Vec<Position>>,
+) {
+    for (index, item) in items.iter().enumerate() {
+        trail.push(index);
+        match item {
+            CollectionItem::Folder(folder) => index_requests(&folder.items, trail, into),
+            CollectionItem::Request(saved) => into
+                .entry((
+                    saved.request.method.as_str().to_owned(),
+                    path_key(&saved.request.url),
+                ))
+                .or_default()
+                .push(trail.clone()),
+        }
+        trail.pop();
+    }
+}
+
+/// The request at `position`. Appending to the tree never moves an earlier
+/// entry, so a position recorded before an `add_request` still addresses it.
+fn request_at<'a>(
+    items: &'a mut [CollectionItem],
+    position: &[usize],
+) -> Option<&'a mut SavedRequest> {
+    let (first, rest) = position.split_first()?;
+    match items.get_mut(*first)? {
+        CollectionItem::Request(saved) if rest.is_empty() => Some(saved),
+        CollectionItem::Folder(folder) => request_at(&mut folder.items, rest),
+        _ => None,
+    }
+}
+
+/// Put a new operation in its path's folder, creating the folder at the end of
+/// the collection when this document introduces a path.
+fn add_request(collection: &mut Collection, operation: Generated) {
+    let existing = collection.items.iter_mut().find_map(|item| match item {
+        CollectionItem::Folder(folder) if folder.name == operation.path => Some(folder),
+        _ => None,
+    });
+    let saved = SavedRequest {
+        id: new_id(),
+        name: operation.name,
+        request: operation.request,
+    };
+    match existing {
+        Some(folder) => folder.items.push(CollectionItem::Request(saved)),
+        None => collection.items.push(CollectionItem::Folder(Folder {
+            id: new_id(),
+            name: operation.path,
+            items: vec![CollectionItem::Request(saved)],
+        })),
+    }
+}
+
+/// The path a URL addresses, with `{name}` and `{{name}}` treated alike, so the
+/// document's `/projects/{id}` and a generated `https://host/projects/{{id}}`
+/// are the same operation. A templated host (`{{base}}/things`) still matches.
+fn path_key(url: &str) -> String {
+    let path = match url.find("://") {
+        Some(scheme) => {
+            let after = &url[scheme + 3..];
+            match after.find('/') {
+                Some(slash) => &after[slash..],
+                None => "/",
+            }
+        }
+        None => match url.find('/') {
+            Some(slash) => &url[slash..],
+            None => url,
+        },
+    };
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    path.replace("{{", "{").replace("}}", "}")
+}
+
+/// The document, or the reason it cannot be read at all.
+fn document_and_host(text: &str) -> crate::Result<(Value, String)> {
     let document: Value = serde_json::from_str(text).or_else(|_| yaml_to_json(text))?;
 
     if let Some(swagger) = document.get("swagger").and_then(Value::as_str) {
@@ -40,34 +315,29 @@ pub fn parse(text: &str, fallback_name: &str) -> crate::Result<BulkImport> {
             "the document has no server URL, so its requests have no host".to_owned(),
         )
     })?;
+    Ok((document, host))
+}
 
-    let mut result = BulkImport::default();
-    let mut collection = Collection::new(
-        new_id(),
-        document
-            .pointer("/info/title")
-            .and_then(Value::as_str)
-            .unwrap_or(fallback_name),
-    );
+/// One request the document describes, before it knows which collection it lands
+/// in.
+struct Generated {
+    path: String,
+    name: String,
+    request: RequestDef,
+}
 
+/// Every operation the document turns into a request, in document order, and
+/// the ones it cannot, named the way [`parse`] reports them.
+fn generated(document: &Value, host: &str, skipped: &mut Vec<Skip>) -> Vec<Generated> {
+    let mut out = Vec::new();
     let Some(paths) = document.get("paths").and_then(Value::as_object) else {
-        result.skipped.push(Skip {
-            at: collection.name.clone(),
-            reason: "no paths".to_owned(),
-        });
-        return Ok(result);
+        return out;
     };
 
     for (path, item) in paths {
         let Some(item) = item.as_object() else {
             continue;
         };
-        let mut folder = Folder {
-            id: new_id(),
-            name: path.clone(),
-            items: Vec::new(),
-        };
-
         for (key, method) in OPERATIONS {
             let Some(operation) = item.get(key) else {
                 continue;
@@ -79,34 +349,20 @@ pub fn parse(text: &str, fallback_name: &str) -> crate::Result<BulkImport> {
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{method} {path}"));
 
-            match request_of(&host, path, &document, item, operation, method) {
-                Ok(request) => folder.items.push(CollectionItem::Request(SavedRequest {
-                    id: new_id(),
+            match request_of(host, path, document, item, operation, method) {
+                Ok(request) => out.push(Generated {
+                    path: path.clone(),
                     name,
                     request,
-                })),
-                Err(reason) => result.skipped.push(Skip {
+                }),
+                Err(reason) => skipped.push(Skip {
                     at: format!("{path} {key}"),
                     reason,
                 }),
             }
         }
-
-        if !folder.items.is_empty() {
-            collection.items.push(CollectionItem::Folder(folder));
-        }
     }
-
-    if collection.items.is_empty() {
-        result.skipped.push(Skip {
-            at: collection.name,
-            reason: "no operations".to_owned(),
-        });
-        return Ok(result);
-    }
-
-    result.collections.push(collection);
-    Ok(result)
+    out
 }
 
 /// The first server's URL, normalized to have no trailing slash so a path can
@@ -364,6 +620,255 @@ mod tests {
       }
     }"#;
 
+    /// What [`parse`] produced for [`SPEC`], the starting point of a re-import.
+    fn imported() -> Collection {
+        parse(SPEC, "fallback").unwrap().collections.remove(0)
+    }
+
+    /// A request by name, through its path folder, for a test that edits it.
+    fn request_mut<'a>(
+        collection: &'a mut Collection,
+        path: &str,
+        name: &str,
+    ) -> &'a mut SavedRequest {
+        collection
+            .items
+            .iter_mut()
+            .find_map(|item| match item {
+                CollectionItem::Folder(folder) if folder.name == path => {
+                    folder.items.iter_mut().find_map(|item| match item {
+                        CollectionItem::Request(saved) if saved.name == name => Some(saved),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no request {name}"))
+    }
+
+    /// The property the acceptance criterion names: a second import of the same
+    /// spec rewrites nothing, not even an id.
+    #[test]
+    fn reimporting_the_same_document_changes_nothing() {
+        let collection = imported();
+        let again = reimport(SPEC, &collection).unwrap();
+        assert!(again.changes.is_empty(), "{:?}", again.changes);
+        assert_eq!(
+            serde_json::to_value(&again.collection).unwrap(),
+            serde_json::to_value(&collection).unwrap(),
+        );
+    }
+
+    #[test]
+    fn a_reimport_into_an_empty_collection_adds_every_operation() {
+        let existing = Collection::new("kept-id", "Existing");
+        let plan = reimport(SPEC, &existing).unwrap();
+        assert_eq!(plan.changes.len(), 3);
+        assert!(plan
+            .changes
+            .iter()
+            .all(|change| change.kind == ChangeKind::Added));
+        assert_eq!(plan.collection.id, "kept-id", "the collection was replaced");
+        assert_eq!(plan.collection.name, "Existing");
+        assert_eq!(folder(&plan.collection, "/health").items.len(), 1);
+    }
+
+    #[test]
+    fn a_deleted_operation_is_added_back_into_its_folder() {
+        let mut collection = imported();
+        // The user removed the POST but kept the folder, as the tree editor does.
+        let comments = collection
+            .items
+            .iter_mut()
+            .find_map(|item| match item {
+                CollectionItem::Folder(folder) if folder.name == "/projects/{id}/comments" => {
+                    Some(folder)
+                }
+                _ => None,
+            })
+            .unwrap();
+        comments.items.retain(|item| match item {
+            CollectionItem::Request(saved) => saved.request.method != Method::Post,
+            _ => true,
+        });
+
+        let plan = reimport(SPEC, &collection).unwrap();
+        assert_eq!(plan.changes.len(), 1);
+        assert_eq!(plan.changes[0].kind, ChangeKind::Added);
+        assert_eq!(plan.changes[0].method, Method::Post);
+        assert_eq!(plan.changes[0].path, "/projects/{id}/comments");
+
+        let comments = folder(&plan.collection, "/projects/{id}/comments");
+        assert_eq!(comments.items.len(), 2, "the POST is back beside the GET");
+    }
+
+    #[test]
+    fn a_new_path_adds_its_folder() {
+        let collection = imported();
+        let spec = SPEC.replace(
+            r#"/health": { "get": { "summary": "Ping" } }"#,
+            r#"/health": { "get": { "summary": "Ping" } },
+               "/version": { "get": { "summary": "Version" } }"#,
+        );
+        let plan = reimport(&spec, &collection).unwrap();
+        assert_eq!(plan.changes.len(), 1);
+        assert_eq!(plan.changes[0].path, "/version");
+        assert_eq!(folder(&plan.collection, "/version").items.len(), 1);
+    }
+
+    /// A row's value is the user's: the document says `limit=25`, the collection
+    /// says `100`, and a re-import does not put 25 back.
+    #[test]
+    fn a_local_value_on_a_generated_row_survives() {
+        let mut collection = imported();
+        request_mut(&mut collection, "/projects/{id}/comments", "List comments")
+            .request
+            .params[0]
+            .value = "100".to_owned();
+
+        let plan = reimport(SPEC, &collection).unwrap();
+        assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+        let list = request(
+            folder(&plan.collection, "/projects/{id}/comments"),
+            "List comments",
+        );
+        assert_eq!(list.params[0].value, "100");
+    }
+
+    #[test]
+    fn a_renamed_request_keeps_its_name() {
+        let mut collection = imported();
+        request_mut(&mut collection, "/health", "Ping").name = "Health check".to_owned();
+
+        let plan = reimport(SPEC, &collection).unwrap();
+        assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+        let health = folder(&plan.collection, "/health");
+        assert_eq!(health.items.len(), 1);
+        let CollectionItem::Request(saved) = &health.items[0] else {
+            unreachable!();
+        };
+        assert_eq!(saved.name, "Health check");
+    }
+
+    #[test]
+    fn a_missing_row_and_body_are_filled_in() {
+        let mut collection = imported();
+        let list = request_mut(&mut collection, "/projects/{id}/comments", "List comments");
+        list.request.params.clear();
+        let create = request_mut(&mut collection, "/projects/{id}/comments", "createComment");
+        create.request.body = Body::None;
+
+        let plan = reimport(SPEC, &collection).unwrap();
+        assert_eq!(plan.changes.len(), 2);
+        let filled = |name: &str| {
+            plan.changes
+                .iter()
+                .find(|change| change.name == name)
+                .unwrap_or_else(|| panic!("no change for {name}"))
+                .kind
+                .clone()
+        };
+        assert_eq!(
+            filled("List comments"),
+            ChangeKind::Updated(vec![Filled::Params])
+        );
+        assert_eq!(
+            filled("createComment"),
+            ChangeKind::Updated(vec![Filled::Body])
+        );
+
+        let comments = folder(&plan.collection, "/projects/{id}/comments");
+        assert_eq!(request(comments, "List comments").params[0].key, "limit");
+        assert!(matches!(
+            &request(comments, "createComment").body,
+            Body::Raw { text, .. } if text.contains("\"text\"")
+        ));
+    }
+
+    /// A body the user wrote outranks the document's skeleton, even though the
+    /// document's is what an import would have generated.
+    #[test]
+    fn an_edited_body_is_not_replaced_by_the_document() {
+        let mut collection = imported();
+        let create = request_mut(&mut collection, "/projects/{id}/comments", "createComment");
+        create.request.body = Body::Raw {
+            mime: "application/json".to_owned(),
+            text: r#"{"text":"hand written"}"#.to_owned(),
+        };
+
+        let plan = reimport(SPEC, &collection).unwrap();
+        assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+        let comments = folder(&plan.collection, "/projects/{id}/comments");
+        let Body::Raw { text, .. } = &request(comments, "createComment").body else {
+            unreachable!();
+        };
+        assert_eq!(text, r#"{"text":"hand written"}"#);
+    }
+
+    /// A re-import adds; it never removes. Dropping an operation from the
+    /// document is not permission to delete a request someone may be using.
+    #[test]
+    fn an_operation_the_document_no_longer_has_is_kept() {
+        let collection = imported();
+        let spec = r#"{"openapi":"3.1.0","info":{"title":"Acme"},
+            "servers":[{"url":"https://api.acme.com/v1/"}],
+            "paths":{"/health":{"get":{"summary":"Ping"}}}}"#;
+
+        let plan = reimport(spec, &collection).unwrap();
+        assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+        assert_eq!(plan.collection.items.len(), 2, "a folder was dropped");
+        assert_eq!(
+            folder(&plan.collection, "/projects/{id}/comments")
+                .items
+                .len(),
+            2
+        );
+    }
+
+    /// Matching is on the path, not the whole URL, so a workspace that templates
+    /// its host still re-imports instead of duplicating every operation.
+    #[test]
+    fn a_templated_host_still_matches_its_operation() {
+        let mut collection = imported();
+        for item in &mut collection.items {
+            if let CollectionItem::Folder(folder) = item {
+                for item in &mut folder.items {
+                    if let CollectionItem::Request(saved) = item {
+                        saved.request.url = saved
+                            .request
+                            .url
+                            .replace("https://api.acme.com/v1", "{{base}}");
+                    }
+                }
+            }
+        }
+
+        let plan = reimport(SPEC, &collection).unwrap();
+        assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+        assert_eq!(plan.collection.items.len(), 2);
+    }
+
+    #[test]
+    fn a_reimport_reports_what_it_could_not_generate() {
+        let spec = r#"{"openapi":"3.0.0","servers":[{"url":"https://x.test"}],
+            "paths":{"/a/{id}": {"get": {}}}}"#;
+
+        let plan = reimport(spec, &Collection::new("c", "C")).unwrap();
+        assert!(plan.collection.items.is_empty());
+        assert!(plan.skipped[0].reason.contains("undeclared path parameter"));
+    }
+
+    #[test]
+    fn reimporting_the_same_document_changes_nothing_after_a_rename() {
+        // `folder()` and `request()` are name-based helpers, so a rename proves
+        // the merge keys on the operation, not on the names a person sees.
+        let mut collection = imported();
+        request_mut(&mut collection, "/projects/{id}/comments", "List comments").name =
+            "Comments".to_owned();
+        let plan = reimport(SPEC, &collection).unwrap();
+        assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+    }
+
     /// Folders arrive in document order, which a JSON object does not promise;
     /// test by name so the assertions say what they mean.
     fn folder<'a>(collection: &'a Collection, path: &str) -> &'a Folder {
@@ -578,6 +1083,32 @@ mod tests {
     /// thread. That cost must stay linear — one pass per document — so four times
     /// the paths may not cost more than eight times the time. The bound is
     /// generous because a debug build is not a benchmark.
+    /// The re-import side of the same document: matching thousands of
+    /// operations against thousands of stored requests must stay linear in the
+    /// document, not scan the collection once per operation.
+    fn reimport_cost(paths: usize) -> (usize, std::time::Duration) {
+        let text = large_document(paths);
+        let collection = parse(&text, "big.json").unwrap().collections.remove(0);
+        let started = std::time::Instant::now();
+        let plan = reimport(&text, &collection).unwrap();
+        assert!(plan.changes.is_empty(), "{} changes", plan.changes.len());
+        (plan.collection.items.len(), started.elapsed())
+    }
+
+    #[test]
+    fn a_large_reimport_stays_linear() {
+        let (some, first) = reimport_cost(500);
+        let (more, second) = reimport_cost(2_000);
+        assert_eq!((some, more), (500, 2_000));
+
+        let ceiling = first.max(std::time::Duration::from_millis(50)) * 8;
+        assert!(
+            second < ceiling,
+            "4,000 operations took {second:?} against {first:?} for 1,000: the \
+             match is growing faster than the document",
+        );
+    }
+
     #[test]
     fn a_large_document_parses_in_linear_time() {
         let (some_requests, some) = cost(500);
