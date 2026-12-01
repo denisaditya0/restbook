@@ -74,6 +74,9 @@ pub(crate) enum Event {
     /// The Auth tab asked to fetch an OAuth token with these settings. The
     /// workspace runs it, because only it holds the transport.
     FetchToken(OAuthConfig),
+    /// The URL completion list's trailing row asked for the response picker. The
+    /// canvas opens the dialog, because a pane never draws one.
+    InsertFromResponse,
 }
 
 /// One line for the interaction log, derived from the event itself. The match
@@ -98,6 +101,7 @@ impl Event {
             Event::Import => Some("event: import file".to_owned()),
             Event::PasteUrl => Some("event: paste url".to_owned()),
             Event::CopyCurl => Some("event: copy as curl".to_owned()),
+            Event::InsertFromResponse => Some("event: insert from a response".to_owned()),
             Event::FetchToken(_) => Some("event: fetch oauth token".to_owned()),
         }
     }
@@ -393,6 +397,11 @@ impl RequestPanel {
                     };
                     this.url_popup
                         .sync(&text, cursor, completion_variables.read(cx));
+                    // The response picker's route from where a user looks for a
+                    // reference. The list owns the keys; the dialog owns the
+                    // choice, so this row inserts nothing itself.
+                    this.url_popup
+                        .set_action(Some(crate::completion::chain_action()));
                     cx.notify();
                 }
                 InputEvent::PressEnter { secondary, shift } => {
@@ -629,6 +638,26 @@ impl RequestPanel {
         if let Some(index) = index {
             self.url_popup.select(index);
         }
+
+        if self.url_popup.action_selected() {
+            // The trailing row writes nothing itself. Drop the partial `{{…` it
+            // was reached through and ask the canvas for the picker, which
+            // writes a whole reference at the caret.
+            let Some(span) = self.url_popup.take_span() else {
+                return;
+            };
+            let url = self.editor.read(cx).url.clone();
+            cx.notify();
+            window.defer(cx, move |window, cx| {
+                url.update(cx, |input, cx| {
+                    input.set_selected_range(span, cx);
+                    input.replace("", window, cx);
+                });
+            });
+            cx.emit(Event::InsertFromResponse);
+            return;
+        }
+
         let Some((span, insert)) = self.url_popup.accept() else {
             return;
         };
@@ -1345,10 +1374,31 @@ impl RequestPanel {
         let palette = self.palette.clone();
 
         let mut list = v_flex().gap(px(self.metrics.space_xs));
-        for (index, row) in rows.iter().enumerate() {
+        // The trailing action is a row, not a completion, but the arrow keys and
+        // a click treat it the same way; `accept_url_completion` is what tells
+        // them apart.
+        let action = self.url_popup.action().cloned();
+        let total = rows.len() + usize::from(action.is_some());
+        for index in 0..total {
+            let Some((id, label, detail)) = (match rows.get(index) {
+                Some(row) => Some((
+                    format!("url-completion:{}", row.label),
+                    row.label.clone(),
+                    row.detail.clone(),
+                )),
+                None => action.as_ref().map(|action| {
+                    (
+                        "url-completion:action".to_owned(),
+                        action.label.clone(),
+                        action.detail.clone(),
+                    )
+                }),
+            }) else {
+                continue;
+            };
             list = list.child(
                 h_flex()
-                    .id(format!("url-completion:{}", row.label))
+                    .id(id)
                     .items_center()
                     .gap(px(self.metrics.space_md))
                     .px(px(self.metrics.space_sm))
@@ -1358,7 +1408,7 @@ impl RequestPanel {
                     .cursor_pointer()
                     .when(index == selected, |this| this.bg(palette.selection))
                     .hover(|this| this.bg(palette.hover))
-                    .child(div().flex_none().child(row.label.clone()))
+                    .child(div().flex_none().child(label))
                     .child(
                         div()
                             .flex_1()
@@ -1366,7 +1416,7 @@ impl RequestPanel {
                             .truncate()
                             .text_xs()
                             .text_color(palette.muted)
-                            .child(row.detail.clone()),
+                            .child(detail),
                     )
                     .on_mouse_down(
                         MouseButton::Left,

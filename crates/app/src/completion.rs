@@ -158,6 +158,16 @@ pub(crate) fn suggestions(variables: &Variables, query: &str) -> Vec<Suggestion>
     rows
 }
 
+/// The trailing row the URL list ends with. It is not a completion: picking it
+/// opens the response picker, which writes a whole `{{chain:…}}` reference.
+pub(crate) fn chain_action() -> Suggestion {
+    Suggestion {
+        label: "From a response…".to_owned(),
+        insert: String::new(),
+        detail: "Insert a value another request returned".to_owned(),
+    }
+}
+
 /// The popup state for one plain `InputState`.
 ///
 /// `EditorState` hosts the kit's completion popover; `InputState` has none, so
@@ -167,6 +177,9 @@ pub(crate) fn suggestions(variables: &Variables, query: &str) -> Vec<Suggestion>
 #[derive(Default)]
 pub(crate) struct Autocomplete {
     open: Option<Reference>,
+    /// A row the pane offers last, which inserts nothing itself. It takes part
+    /// in the arrow keys, so it is reachable without a mouse.
+    action: Option<Suggestion>,
 }
 
 struct Reference {
@@ -197,6 +210,32 @@ impl Autocomplete {
         self.open = None;
     }
 
+    /// Offer `action` as a trailing row, or none. Set on every sync by the pane
+    /// that wants one; the completion list itself never adds it.
+    pub(crate) fn set_action(&mut self, action: Option<Suggestion>) {
+        self.action = action;
+    }
+
+    /// The trailing row, when the pane offered one and the list is open.
+    pub(crate) fn action(&self) -> Option<&Suggestion> {
+        self.open.as_ref().and(self.action.as_ref())
+    }
+
+    /// Whether the highlighted row is the trailing action rather than a
+    /// suggestion, so the pane opens the picker instead of inserting text.
+    pub(crate) fn action_selected(&self) -> bool {
+        match (&self.open, &self.action) {
+            (Some(reference), Some(_)) => reference.selected >= reference.rows.len(),
+            _ => false,
+        }
+    }
+
+    /// The span an accept would replace, without inserting anything. The pane
+    /// uses it to drop the partial `{{…` before the picker writes a reference.
+    pub(crate) fn take_span(&mut self) -> Option<ByteRange<usize>> {
+        self.open.take().map(|reference| reference.span)
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         self.open.is_some()
     }
@@ -214,7 +253,9 @@ impl Autocomplete {
         let Some(reference) = self.open.as_mut() else {
             return false;
         };
-        let len = reference.rows.len() as isize;
+        // The trailing action is a row too, or the arrow keys could never reach
+        // it.
+        let len = (reference.rows.len() + usize::from(self.action.is_some())) as isize;
         reference.selected = (reference.selected as isize + delta).rem_euclid(len) as usize;
         true
     }
@@ -222,9 +263,17 @@ impl Autocomplete {
     /// Highlight `index`: a click names its row directly instead of moving the
     /// highlight first.
     pub(crate) fn select(&mut self, index: usize) {
-        if let Some(reference) = self.open.as_mut() {
-            reference.selected = index.min(reference.rows.len().saturating_sub(1));
-        }
+        let Some(reference) = self.open.as_mut() else {
+            return;
+        };
+        let rows = reference.rows.len();
+        // The action is the row after the last suggestion, if there is one.
+        let last = if self.action.is_some() {
+            rows
+        } else {
+            rows.saturating_sub(1)
+        };
+        reference.selected = index.min(last);
     }
 
     /// The span to replace and the text to put there. Closes the popup, so an
@@ -490,8 +539,73 @@ mod enter_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{matches_query, one_line, open_reference};
+    use super::Suggestion;
+    use super::{chain_action, matches_query, one_line, open_reference, Autocomplete, Reference};
     use ropey::Rope;
+
+    fn suggestion(label: &str) -> Suggestion {
+        Suggestion {
+            label: label.to_owned(),
+            insert: format!("{{{{{label}}}}}"),
+            detail: String::new(),
+        }
+    }
+
+    /// A list of two completions plus the trailing action, as the URL bar builds
+    /// it: the action is the row after the last suggestion.
+    fn with_action(selected: usize) -> Autocomplete {
+        Autocomplete {
+            open: Some(Reference {
+                span: 0..4,
+                rows: vec![suggestion("a"), suggestion("b")],
+                selected,
+            }),
+            action: Some(chain_action()),
+        }
+    }
+
+    #[test]
+    fn the_arrow_keys_reach_the_trailing_action() {
+        let mut popup = with_action(1);
+        assert!(popup.move_selection(1));
+        assert!(popup.action_selected());
+        // ...and wrap back to the first completion.
+        assert!(popup.move_selection(1));
+        assert!(!popup.action_selected());
+        assert_eq!(popup.visible().map(|(_, selected)| selected), Some(0));
+    }
+
+    #[test]
+    fn a_click_can_select_the_action_and_the_last_row() {
+        let mut popup = with_action(0);
+        popup.select(2);
+        assert!(popup.action_selected());
+
+        popup.select(99);
+        assert!(
+            popup.action_selected(),
+            "clamped to the action, not past it"
+        );
+    }
+
+    #[test]
+    fn the_action_reports_its_span_and_inserts_nothing() {
+        let mut popup = with_action(2);
+        assert_eq!(popup.accept(), None, "the action is not a completion");
+
+        let mut popup = with_action(2);
+        assert_eq!(popup.take_span(), Some(0..4));
+        assert!(!popup.is_open(), "taking the span closes the list");
+    }
+
+    #[test]
+    fn without_an_action_the_last_completion_is_the_last_row() {
+        let mut popup = with_action(0);
+        popup.set_action(None);
+        popup.select(99);
+        assert_eq!(popup.visible().map(|(_, selected)| selected), Some(1));
+        assert!(!popup.action_selected());
+    }
 
     fn open(text: &str) -> Option<(usize, String)> {
         open_at(text, text.len())
