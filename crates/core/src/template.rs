@@ -121,6 +121,10 @@ pub fn reference_fields(request: &RequestDef) -> Vec<String> {
             fields.push(username.clone());
             fields.push(password.clone());
         }
+        Auth::Digest { username, password } => {
+            fields.push(username.clone());
+            fields.push(password.clone());
+        }
         Auth::Bearer { token } => fields.push(token.clone()),
         Auth::ApiKey { name, value, .. } => {
             fields.push(name.clone());

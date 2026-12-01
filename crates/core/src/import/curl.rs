@@ -101,6 +101,13 @@ pub fn to_curl(request: &RequestDef) -> String {
             parts.push("-u".to_owned());
             parts.push(quote(&format!("{username}:{password}")));
         }
+        // `--digest` makes curl answer the 401 challenge instead of sending the
+        // credentials unasked, which is what this request does.
+        Auth::Digest { username, password } => {
+            parts.push("--digest".to_owned());
+            parts.push("-u".to_owned());
+            parts.push(quote(&format!("{username}:{password}")));
+        }
         Auth::Bearer { token } => {
             parts.push("-H".to_owned());
             parts.push(quote(&format!("Authorization: Bearer {token}")));

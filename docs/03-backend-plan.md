@@ -43,6 +43,7 @@ planned; the dev-only ones never reach a release build.
 |---|---|---|
 | `bytes` | `Bytes`-backed request and response bodies, zero-copy chunks | B18 |
 | `encoding_rs` + `mime` | decode a `text/*` body by its `charset=`, not `from_utf8_lossy` | unassigned (response pane) |
+| `md-5` | RFC 7616 `Digest` auth: most servers still send `algorithm=MD5`, and `-sess` variants need it. Same RustCrypto family as `sha2` | 0.3.3 |
 | `serde_path_to_error` | an import error names `resources[2].request.url`, not serde's bare type | unassigned (import) |
 | `chacha20poly1305` + `base64` | an XChaCha20-Poly1305 envelope for `restbook.local.json` and for one shared value, text-encoded so it survives JSON | 0.3.2 |
 | `notify` | workspace file watch | B24 |

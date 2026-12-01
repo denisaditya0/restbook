@@ -151,6 +151,7 @@ Transport, headers, cookies, requests:
 | `/cookies` | five `Set-Cookie` headers, one name repeated | the Cookies tab, attributes, quoted values |
 | `/redirect?hops=<n>&status=<3xx>` | a chain ending at `/one-line` | follow-redirects on and off (Settings) |
 | `/echo` | the request reflected as JSON | `POST`/`PUT`/`PATCH`/`DELETE` bodies, repeated query parameters, headers |
+| `/digest` | a `401` Digest challenge, then `{"authenticated":true,…}` for `digest`/`secret` | the Digest round trip, and a wrong password staying challenged |
 
 Every path takes `?delay=<ms>` to hold the response open before it starts, and
 the bodies are deterministic, so two sends of the same request are
@@ -493,9 +494,9 @@ and a single-panel region suppresses its title bar entirely.
     overrides either, and a section disappears when it has nothing left to show.
   - Body is none, raw (JSON/XML/text/HTML language presets), or form-urlencoded.
     The raw language picks the `Content-Type`; it is not a separate header.
-  - Auth is none, inherit (the request's collection), basic, bearer, an API key
-    (header or query string), or OAuth 2.0 (authorization code with PKCE, or
-    client credentials).
+  - Auth is none, inherit (the request's collection), basic, digest, bearer, an
+    API key (header or query string), or OAuth 2.0 (authorization code with
+    PKCE, or client credentials).
 
   Only what is on screen is sent: the editor state is folded into the
   `RequestDef` immediately before every send.

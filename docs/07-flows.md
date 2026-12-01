@@ -389,7 +389,7 @@ Five tabs, from the `EditorTab` enum: **Params, Headers, Body, Auth, Settings**.
 | Params | key/value table (enabled toggle, remove, Add), `{{…}}` completion; a Table/Raw switch turns the rows into wire-form text |
 | Headers | key/value table; two collapsed groups beneath it list the collection's inherited headers, then the engine defaults, both read-only |
 | Body | kind strip: None / Raw / Form / Multipart / Binary; Raw has mime buttons + a code editor; Form has a Table/Raw switch; Multipart has a parts table with Choose… |
-| Auth | kind strip: None / Inherit / Basic / Bearer / API key / OAuth 2.0; Inherit names the collection's auth, or says the collection sets none; API key has a "query string" checkbox; OAuth 2.0 picks a grant and carries the client, authorize, and token fields |
+| Auth | kind strip: None / Inherit / Basic / Digest / Bearer / API key / OAuth 2.0; Inherit names the collection's auth, or says the collection sets none; API key has a "query string" checkbox; OAuth 2.0 picks a grant and carries the client, authorize, and token fields |
 | Settings | timeout, follow-redirects, insecure TLS |
 
 The table shows `RequestDef.params`. A query string typed into the URL row moves

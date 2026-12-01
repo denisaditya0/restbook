@@ -83,6 +83,7 @@ fn visit_auth(
 ) {
     let value = match auth {
         Auth::Basic { password, .. } => password,
+        Auth::Digest { password, .. } => password,
         Auth::Bearer { token } => token,
         Auth::ApiKey { value, .. } => value,
         Auth::OAuth2 { config, .. } => &mut config.client_secret,

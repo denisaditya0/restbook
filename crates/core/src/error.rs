@@ -13,6 +13,9 @@ pub enum Error {
     #[error("no response value for `{{{{chain:{0}}}}}`")]
     UnknownChain(String),
 
+    #[error("digest: {0}")]
+    Digest(String),
+
     #[error("invalid url: {0}")]
     InvalidUrl(String),
 

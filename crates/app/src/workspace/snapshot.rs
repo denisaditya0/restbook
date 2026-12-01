@@ -299,6 +299,7 @@ fn secret_values(request: &RequestDef) -> Vec<String> {
     }
     match &request.auth {
         Auth::Basic { password, .. } => values.push(password.clone()),
+        Auth::Digest { password, .. } => values.push(password.clone()),
         Auth::Bearer { token } => values.push(token.clone()),
         Auth::ApiKey { value, .. } => values.push(value.clone()),
         // The OAuth token is supplied at send time and never persisted, so
