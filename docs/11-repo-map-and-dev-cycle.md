@@ -79,7 +79,11 @@ runner. Build commands are `cargo` plus the `scripts/dev.*` wrappers.
 │   │   └── src/
 │   │       ├── lib.rs           MemoryStore + shared store helpers
 │   │       ├── jsonl.rs         JsonlStore (plaintext, dev/fallback)
-│   │       ├── folder.rs        FolderStore (Git-friendly workspace on disk)
+│   │       ├── folder/          FolderStore (Git-friendly workspace on disk)
+│   │       │   ├── mod.rs       the store, its directory layout, and the `Store` impl
+│   │       │   ├── layout.rs    collection and request files, and the migration
+│   │       │   ├── local.rs     the gitignored local file and its sealing
+│   │       │   └── tests.rs     the workspace's behaviour tests
 │   │       └── sqlcipher/       SqlcipherStore (feature = "sqlcipher")
 │   │           ├── mod.rs       the struct, open(), and the `Store` impl
 │   │           ├── schema.rs    tables, migrations, and the search index
