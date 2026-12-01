@@ -47,6 +47,7 @@ Priority:
 | 3.7 The Collections tree draws every row every frame | `CollectionsPanel::flatten`, `uniform_list("collections-rows")` |
 | 3.8 A large import shows nothing while it works | `Workspace::show_import_busy`, `ImportFormat::detect` (B30) |
 | 3.9 The destination picker built a menu row per collection and folder | `workspace/destination_picker.rs` (virtualized `Select`) |
+| 3.12 The URL's query string is not shown in the Params tab | `core::query::split`, `RequestEditor::sync_url_query` |
 | 4.1 Undo for a delete | `Workspace::undo_delete`, `FlashAction` |
 | 4.2 Delete dialogs name the item | `Workspace::open_delete_dialog` |
 | 4.3 Batch close confirmation copy | `close_tabs_copy`, `PendingDelete::Tabs` |
@@ -360,26 +361,22 @@ Refs: `main.rs` (`WindowOptions.window_bounds`), `workspace/persistence.rs`.
 
 ### 3.12 The URL's query string is not shown in the Params tab — **P2**
 
-`RequestDef.url` may carry `?key=value` and `RequestDef.params` is a second,
-separate list. `prepare()` keeps the URL's query and appends the enabled param
-rows after it, so a pasted address with `?mpeNumber=…` sends correctly but the
-Params tab reads "No rows yet", and the two are never reconciled — a param row
-with the same key as the URL sends that key twice. Postman parses the URL query
-into the Params table and strips it from the URL, which is why the empty table
-looks wrong here.
+Closed. `RequestDef.url` may carry `?key=value` and `RequestDef.params` is a
+second, separate list, while `prepare()` keeps the URL's query and appends the
+enabled param rows after it. A pasted address with `?mpeNumber=…` therefore sent
+correctly but the Params tab read "No rows yet", and a param row with the same
+key as the URL sent that key twice.
 
-**Fix:** pick one of two policies:
+The URL field now syncs on blur — the committed-edit moment, never per keystroke:
+`core::query::split` returns the URL without its query plus the decoded pairs,
+and `RequestEditor::sync_url_query` appends them to the table. Decoding on the
+way in is what lets `prepare()` re-encode on the way out, so the request is
+unchanged. A query that would not survive the trip byte for byte is left on the
+URL: a segment without `=`, a `+` (it would come back as `%20`), or an escape
+that is not `%XX`.
 
-- **Copy only** — keep the two sources, but the Params empty state names the URL
-  query ("The query string in the URL is sent as-is") while the URL contains a
-  `?`.
-- **Sync** — on paste or blur, parse the URL query into `params` rows and strip
-  it from the URL, the way `import/bruno.rs` merges them. Only on a committed
-  edit, never per keystroke, and only when it round-trips losslessly.
-
-Refs: `core/src/prepare.rs` (`prepare_with` query folding),
-`panels/editor/kv_table.rs`, `panels/editor/mod.rs` (Params tab),
-`core/src/import/bruno.rs` (`query_rows`).
+Refs: `core/src/query.rs`, `RequestEditor::sync_url_query`,
+`core/src/prepare.rs` (`prepare_with` query folding).
 
 ### 3.13 Per-tab view state is never pruned — **P3**
 

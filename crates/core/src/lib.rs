@@ -17,6 +17,7 @@ pub mod model;
 pub mod net;
 pub mod oauth;
 pub mod prepare;
+pub mod query;
 pub mod secrets;
 pub mod store;
 pub mod template;
