@@ -1,11 +1,13 @@
 //! A Git-friendly workspace on disk: one `collection.json` per collection under
-//! `collections/<slug>/`, environments under `environments/`, gitignored local
-//! state in `restbook.local.json`, and history in the gitignored `.restbook/`.
+//! `collections/<slug>/`, one file per request under `requests/` beside it,
+//! environments under `environments/`, gitignored local state in
+//! `restbook.local.json`, and history in the gitignored `.restbook/`.
 //!
 //! Saves are VCS-stable: keys are sorted, secrets become placeholders (real
-//! values stay local), and every write is temp-file plus rename.
+//! values stay local), and every write is temp-file plus rename. Editing one
+//! request diffs one file rather than the whole collection.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use restbook_core::secrets::{self, SecretSlot, REDACTED};
 use restbook_core::store::Draft;
 use restbook_core::{
-    Collection, Environment, Error, HistoryEntry, HistoryFilter, HistoryHit, HistoryStats, Kv,
-    Origin, Result, Store,
+    Auth, Collection, CollectionItem, Environment, Error, Folder, HistoryEntry, HistoryFilter,
+    HistoryHit, HistoryStats, Kv, Origin, Result, SavedRequest, Store,
 };
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +32,9 @@ pub const MARKER_FILE: &str = "restbook.json";
 const COLLECTIONS_DIR: &str = "collections";
 const ENVIRONMENTS_DIR: &str = "environments";
 
+/// One file per request, inside a collection's directory.
+const REQUESTS_DIR: &str = "requests";
+
 /// Local-only state, expected to be gitignored.
 const LOCAL_FILE: &str = "restbook.local.json";
 
@@ -37,24 +42,58 @@ const LOCAL_FILE: &str = "restbook.local.json";
 /// the workspace scopes its history to this directory.
 pub const STATE_DIR: &str = ".restbook";
 
-/// The file name every collection is stored under, inside its own directory.
-/// A directory rather than `collections/foo.json` so a future format can put a
-/// request-per-file layout beside `collection.json` without moving anything.
+/// The file name every collection is stored under, inside its own directory. It
+/// holds the collection's settings and the item tree; a request's definition
+/// lives in `requests/`, so editing one request rewrites one file.
 const COLLECTION_FILE: &str = "collection.json";
 
-/// A workspace's `restbook.json`. Deliberately tiny: it carries the format
-/// version and nothing that changes on every edit, so it is not a merge
-/// hot-spot.
+/// 2 is one file per request; 1 kept the request inside `collection.json`. The
+/// marker names it so a build that only understands 1 can refuse the layout,
+/// and a collection still in the older shape is migrated when it is opened.
+const FORMAT_VERSION: u32 = 2;
+
+/// The tracked view of a collection: its settings and its item tree, with every
+/// request reduced to an id. The [`SavedRequest`] itself lives in `requests/`,
+/// so an edit diffs one file instead of the whole collection.
 #[derive(Debug, Serialize, Deserialize)]
-struct Marker {
-    /// Bumped only for a breaking layout change, so an older app can refuse
-    /// rather than silently rewrite in the wrong shape.
-    version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
+struct StoredCollection {
+    id: String,
+    name: String,
+    #[serde(default)]
+    variables: Vec<Kv>,
+    #[serde(default)]
+    auth: Auth,
+    #[serde(default)]
+    headers: Vec<Kv>,
+    #[serde(default)]
+    items: Vec<StoredItem>,
 }
 
-const FORMAT_VERSION: u32 = 1;
+/// An entry in a collection's tree, tagged the way [`CollectionItem`] is so the
+/// tree reads the same across the two layouts and a folder entry diffs to
+/// nothing when a collection is migrated.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum StoredItem {
+    Folder(StoredFolder),
+    Request(StoredRequest),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredFolder {
+    id: String,
+    name: String,
+    #[serde(default)]
+    items: Vec<StoredItem>,
+}
+
+/// A request's place in the tree. Only the id: the [`SavedRequest`] itself is a
+/// file under `requests/`, and it is found by this id rather than by its file
+/// name, so renaming a request moves a file and edits nothing else.
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredRequest {
+    id: String,
+}
 
 /// The gitignored half of a workspace: things that are true for *this* machine
 /// or *this* person, not for everyone who clones it.
@@ -298,10 +337,7 @@ impl FolderStore {
             );
         }
 
-        write_marker(&root, FORMAT_VERSION)?;
-        write_gitignore(&root)?;
-
-        Ok(Self {
+        let store = Self {
             root,
             state,
             local: Mutex::new(local),
@@ -310,7 +346,13 @@ impl FolderStore {
             workspace_cipher: workspace_key.map(Cipher::new),
             warnings: Mutex::new(warnings),
             local_lock: Mutex::new(()),
-        })
+        };
+        // Before the marker names the new layout, so a migration that fails
+        // leaves the workspace marked the way it was found.
+        store.migrate_layout()?;
+        write_marker(store.root(), FORMAT_VERSION)?;
+        write_gitignore(store.root())?;
+        Ok(store)
     }
 
     /// Values that could not be opened when this workspace was loaded, named so
@@ -366,12 +408,7 @@ impl FolderStore {
     /// a name changed, and two renames would leave two directories.
     fn existing_collection_dir(&self, id: &str) -> Result<Option<PathBuf>> {
         for dir in self.collection_dirs()? {
-            let path = dir.join(COLLECTION_FILE);
-            let Ok(bytes) = fs::read(&path) else { continue };
-            let Ok(collection) = serde_json::from_slice::<Collection>(&bytes) else {
-                continue;
-            };
-            if collection.id == id {
+            if collection_id(&dir.join(COLLECTION_FILE)).as_deref() == Some(id) {
                 return Ok(Some(dir));
             }
         }
@@ -426,6 +463,29 @@ impl FolderStore {
         }
         let file = local.to_file(self.local_cipher.as_ref())?;
         write_json(&self.root.join(LOCAL_FILE), &file, true)
+    }
+
+    /// Rewrite a workspace that kept its requests inside `collection.json` into
+    /// the one-file-per-request layout. Idempotent: a collection with no inline
+    /// request is left untouched, so an interrupted migration is finished by the
+    /// next open.
+    fn migrate_layout(&self) -> Result<()> {
+        for dir in self.collection_dirs()? {
+            let path = dir.join(COLLECTION_FILE);
+            let Ok(bytes) = fs::read(&path) else { continue };
+            if !has_inline_requests(&bytes) {
+                continue;
+            }
+            let Ok(collection) = serde_json::from_slice::<Collection>(&bytes) else {
+                // A hand edit gone wrong is named and skipped, exactly as the
+                // read path does, rather than taking the workspace down.
+                log::warn!("leaving unreadable collection {} alone", path.display());
+                continue;
+            };
+            log::info!("rewriting {} with one file per request", collection.name);
+            write_collection(&dir, &collection)?;
+        }
+        Ok(())
     }
 }
 
@@ -506,24 +566,37 @@ impl Store for FolderStore {
             // Neither should take the whole workspace down, so both are named
             // and skipped rather than propagated.
             let Ok(bytes) = fs::read(&path) else { continue };
-            match serde_json::from_slice::<Collection>(&bytes) {
-                Ok(mut collection) => {
-                    // A tracked file holds placeholders where a credential was;
-                    // splice this machine's real values back before the
-                    // collection leaves the store.
-                    let local = self
-                        .local
-                        .lock()
-                        .map_err(|_| Error::Store("local workspace lock poisoned".to_owned()))?;
-                    secrets::visit_collection_secrets(&mut collection, &mut |slot| {
-                        restore_from(slot, &local.secrets, self.workspace_cipher.as_ref())
-                    });
-                    collections.push(collection);
+            let parsed = if has_inline_requests(&bytes) {
+                // The layout before one file per request. It is migrated on the
+                // next open, and readable until then.
+                serde_json::from_slice::<Collection>(&bytes).map_err(|error| error.to_string())
+            } else {
+                match serde_json::from_slice::<StoredCollection>(&bytes) {
+                    Ok(stored) => match read_requests(&dir.join(REQUESTS_DIR)) {
+                        Ok(mut requests) => Ok(join_collection(stored, &mut requests)),
+                        Err(error) => Err(format!("requests/ cannot be read: {error}")),
+                    },
+                    Err(error) => Err(error.to_string()),
                 }
+            };
+            let mut collection = match parsed {
+                Ok(collection) => collection,
                 Err(error) => {
-                    log::warn!("skipping unreadable collection {}: {error}", path.display())
+                    log::warn!("skipping unreadable collection {}: {error}", path.display());
+                    continue;
                 }
-            }
+            };
+            // A tracked file holds placeholders where a credential was; splice
+            // this machine's real values back before the collection leaves the
+            // store.
+            let local = self
+                .local
+                .lock()
+                .map_err(|_| Error::Store("local workspace lock poisoned".to_owned()))?;
+            secrets::visit_collection_secrets(&mut collection, &mut |slot| {
+                restore_from(slot, &local.secrets, self.workspace_cipher.as_ref())
+            });
+            collections.push(collection);
         }
         // Directory order is the on-disk order, which the filesystem does not
         // promise to keep stable; the name is what a human expects.
@@ -569,7 +642,7 @@ impl Store for FolderStore {
             local.normalize();
             self.write_local(&local)?;
         }
-        write_json(&dir.join(COLLECTION_FILE), &redacted, false)
+        write_collection(&dir, &redacted)
     }
 
     fn delete_collection(&self, id: &str) -> Result<()> {
@@ -766,6 +839,219 @@ impl FolderStore {
     }
 }
 
+/// Whether a collection file still keeps any request inline, which is the layout
+/// before one file per request. This is decided on the shape of the file rather
+/// than on a version number, so a workspace that lost its marker, or a collection
+/// copied in from an old checkout, is still recognized and migrated.
+fn has_inline_requests(bytes: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return false;
+    };
+    value
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| items.iter().any(inline_request))
+}
+
+fn inline_request(value: &serde_json::Value) -> bool {
+    match value.get("type").and_then(serde_json::Value::as_str) {
+        Some("request") => value.get("request").is_some(),
+        Some("folder") => value
+            .get("items")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|items| items.iter().any(inline_request)),
+        _ => false,
+    }
+}
+
+/// Write one collection: the settings and the tree into `collection.json`, each
+/// request into its own file, and then remove the files of requests that are no
+/// longer in the tree.
+///
+/// The tree is written last, so a crash leaves it naming files that exist rather
+/// than missing ones. A request is found again by the id inside it, not by its
+/// file name, so renaming one moves its file and edits nothing else.
+fn write_collection(dir: &Path, collection: &Collection) -> Result<()> {
+    let (stored, requests) = split_collection(collection);
+    let requests_dir = dir.join(REQUESTS_DIR);
+    let mut written = BTreeSet::new();
+    for request in &requests {
+        let path = requests_dir.join(format!("{}.json", slug(&request.name, &request.id)));
+        write_json_unless_changed(&path, request, false)?;
+        written.insert(path);
+    }
+    write_json_unless_changed(&dir.join(COLLECTION_FILE), &stored, false)?;
+    prune_requests(&requests_dir, &written)
+}
+
+/// Remove request files the tree no longer names, which is how a deleted or
+/// renamed request leaves no stale file behind.
+///
+/// A file this build cannot parse is kept and named: it may be a hand edit, and
+/// a save must never be what destroys one.
+fn prune_requests(dir: &Path, written: &BTreeSet<PathBuf>) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for path in entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+    {
+        if written.contains(&path) || path.extension().and_then(|ext| ext.to_str()) != Some("json")
+        {
+            continue;
+        }
+        let readable = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<SavedRequest>(&bytes).ok());
+        match readable {
+            Some(_) => {
+                if let Err(error) = fs::remove_file(&path) {
+                    log::warn!("could not remove {}: {error}", path.display());
+                }
+            }
+            None => log::warn!(
+                "leaving {} alone; this build cannot read it",
+                path.display()
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Every request file under `dir`, grouped by id and in path order, so a tree
+/// that names the same id twice still gets a definition for each entry.
+fn read_requests(dir: &Path) -> Result<BTreeMap<String, VecDeque<SavedRequest>>> {
+    let mut by_id: BTreeMap<String, VecDeque<SavedRequest>> = BTreeMap::new();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(by_id),
+        Err(error) => return Err(error.into()),
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .collect();
+    paths.sort();
+    for path in paths {
+        let Ok(bytes) = fs::read(&path) else { continue };
+        match serde_json::from_slice::<SavedRequest>(&bytes) {
+            Ok(request) => by_id
+                .entry(request.id.clone())
+                .or_default()
+                .push_back(request),
+            Err(error) => log::warn!(
+                "ignoring unreadable request file {}: {error}",
+                path.display()
+            ),
+        }
+    }
+    Ok(by_id)
+}
+
+/// The id inside a `collection.json`, whichever layout wrote it. This is what a
+/// rename matches on, so it has to read a file the migration has not reached yet.
+fn collection_id(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    if let Ok(stored) = serde_json::from_slice::<StoredCollection>(&bytes) {
+        return Some(stored.id);
+    }
+    serde_json::from_slice::<Collection>(&bytes)
+        .ok()
+        .map(|collection| collection.id)
+}
+
+fn split_collection(collection: &Collection) -> (StoredCollection, Vec<SavedRequest>) {
+    let mut requests = Vec::new();
+    let items = collection
+        .items
+        .iter()
+        .map(|item| split_item(item, &mut requests))
+        .collect();
+    let stored = StoredCollection {
+        id: collection.id.clone(),
+        name: collection.name.clone(),
+        variables: collection.variables.clone(),
+        auth: collection.auth.clone(),
+        headers: collection.headers.clone(),
+        items,
+    };
+    (stored, requests)
+}
+
+fn split_item(item: &CollectionItem, requests: &mut Vec<SavedRequest>) -> StoredItem {
+    match item {
+        CollectionItem::Folder(folder) => StoredItem::Folder(StoredFolder {
+            id: folder.id.clone(),
+            name: folder.name.clone(),
+            items: folder
+                .items
+                .iter()
+                .map(|item| split_item(item, requests))
+                .collect(),
+        }),
+        CollectionItem::Request(request) => {
+            requests.push(request.clone());
+            StoredItem::Request(StoredRequest {
+                id: request.id.clone(),
+            })
+        }
+    }
+}
+
+fn join_collection(
+    stored: StoredCollection,
+    requests: &mut BTreeMap<String, VecDeque<SavedRequest>>,
+) -> Collection {
+    Collection {
+        id: stored.id,
+        name: stored.name,
+        variables: stored.variables,
+        auth: stored.auth,
+        headers: stored.headers,
+        items: stored
+            .items
+            .into_iter()
+            .filter_map(|item| join_item(item, requests))
+            .collect(),
+    }
+}
+
+/// Rebuild one tree entry. A request whose file is missing or unreadable is
+/// named and left out: the tree keeps the rest, and the orphaned file stays on
+/// disk for the person who can fix it.
+fn join_item(
+    item: StoredItem,
+    requests: &mut BTreeMap<String, VecDeque<SavedRequest>>,
+) -> Option<CollectionItem> {
+    match item {
+        StoredItem::Folder(folder) => Some(CollectionItem::Folder(Folder {
+            id: folder.id,
+            name: folder.name,
+            items: folder
+                .items
+                .into_iter()
+                .filter_map(|item| join_item(item, requests))
+                .collect(),
+        })),
+        StoredItem::Request(stub) => {
+            match requests.get_mut(&stub.id).and_then(VecDeque::pop_front) {
+                Some(request) => Some(CollectionItem::Request(request)),
+                None => {
+                    log::warn!(
+                        "no file under {REQUESTS_DIR}/ for request {}; it is left out of the tree",
+                        stub.id
+                    );
+                    None
+                }
+            }
+        }
+    }
+}
+
 /// A filename-safe form of `name`, with the first 8 characters of `id` appended
 /// so two collections sharing a name get distinct directories.
 ///
@@ -943,19 +1229,55 @@ fn workspace_key() -> Option<[u8; 32]> {
     }
 }
 
+/// Write the layout version into the marker, creating the file when absent.
+///
+/// Every other key is kept: a marker may carry settings this build does not own,
+/// and a hand-edited one is never rewritten. A workspace written by a newer build
+/// is refused rather than read in the wrong shape.
 fn write_marker(root: &Path, version: u32) -> Result<()> {
     let path = root.join(MARKER_FILE);
-    if path.exists() {
+    let (mut marker, existed) = match fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(serde_json::Value::Object(map)) => (map, true),
+            _ => {
+                log::warn!("{} is not a JSON object; leaving it alone", path.display());
+                return Ok(());
+            }
+        },
+        // A workspace made from the UI writes the marker itself, so an absent
+        // file here is a fresh workspace either way.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            (serde_json::Map::new(), false)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let current = marker
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as u32;
+    if current == version {
         return Ok(());
     }
-    write_json(
-        &path,
-        &Marker {
-            version,
-            name: None,
-        },
-        false,
-    )
+    if current > version {
+        return Err(Error::Store(format!(
+            "{} was written in format {current}; this build reads format {version}",
+            path.display()
+        )));
+    }
+    marker.insert("version".to_owned(), serde_json::Value::from(version));
+    match write_json(&path, &marker, false) {
+        Ok(()) => Ok(()),
+        // The version is a hint for a later build, not something reading the
+        // collections needs, so a checkout that cannot be written still opens.
+        Err(error) if existed => {
+            log::error!(
+                "could not record format {version} in {}: {error}",
+                path.display()
+            );
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// A `.gitignore` that keeps the secrets and the response bodies out of a
@@ -989,11 +1311,29 @@ target/
 /// `serde_json::Value` costs one allocation on a path that runs at most once per
 /// save.
 fn write_json<T: Serialize>(path: &Path, value: &T, private: bool) -> Result<()> {
+    write_bytes(path, &json_bytes(value)?, private)
+}
+
+/// Write JSON only when the bytes differ. A collection save holds every request
+/// in the collection, and a save that edits one of them must not rewrite the
+/// rest: a large collection would pay a sync per file for no change.
+fn write_json_unless_changed<T: Serialize>(path: &Path, value: &T, private: bool) -> Result<()> {
+    let bytes = json_bytes(value)?;
+    if fs::read(path).is_ok_and(|existing| existing == bytes) {
+        return Ok(());
+    }
+    write_bytes(path, &bytes, private)
+}
+
+fn json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let value = serde_json::to_value(value)?;
     let sorted = sort_keys(value);
     let mut bytes = serde_json::to_vec_pretty(&sorted)?;
     bytes.push(b'\n');
+    Ok(bytes)
+}
 
+fn write_bytes(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             crate::secure::create_dir(parent)?;
@@ -1007,7 +1347,7 @@ fn write_json<T: Serialize>(path: &Path, value: &T, private: bool) -> Result<()>
     } else {
         File::create(&temp)?
     };
-    file.write_all(&bytes)?;
+    file.write_all(bytes)?;
     // `flush` only drains this process's buffer; the file is unbuffered, so
     // `sync_all` is what makes "written" true before the caller is told so.
     file.flush()?;
@@ -1076,6 +1416,41 @@ mod tests {
             })],
             ..Collection::new(id, name)
         }
+    }
+
+    /// The directory one collection is written to.
+    fn collection_in(root: &Path, slug: &str) -> PathBuf {
+        root.join(COLLECTIONS_DIR).join(slug)
+    }
+
+    /// Every tracked file of a collection — `collection.json` and each request —
+    /// in path order, so a test can assert over the whole diff surface.
+    fn tracked_files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files = vec![(
+            dir.join(COLLECTION_FILE),
+            fs::read(dir.join(COLLECTION_FILE)).unwrap_or_default(),
+        )];
+        if let Ok(entries) = fs::read_dir(dir.join(REQUESTS_DIR)) {
+            let mut paths: Vec<PathBuf> = entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .collect();
+            paths.sort();
+            for path in paths {
+                files.push((path.clone(), fs::read(&path).unwrap_or_default()));
+            }
+        }
+        files
+    }
+
+    /// The same files as text, for an assertion about content. Paths are left
+    /// out on purpose: a temp directory's name is not part of the workspace.
+    fn tracked_text(dir: &Path) -> String {
+        tracked_files(dir)
+            .into_iter()
+            .map(|(_, bytes)| String::from_utf8_lossy(&bytes).into_owned())
+            .collect::<Vec<String>>()
+            .join("\n")
     }
 
     #[test]
@@ -1152,17 +1527,262 @@ mod tests {
         let store = unkeyed(&dir).unwrap();
         let collection = sample_collection("col-1", "Example");
         store.save_collection(&collection).unwrap();
-        let file = dir
-            .join(COLLECTIONS_DIR)
-            .join("example-col1")
-            .join(COLLECTION_FILE);
-        let first = fs::read(&file).unwrap();
+        let collection_dir = collection_in(&dir, "example-col1");
+        let first = tracked_files(&collection_dir);
 
         store.save_collection(&collection).unwrap();
-        let second = fs::read(&file).unwrap();
+        let second = tracked_files(&collection_dir);
 
-        assert_eq!(first, second, "a no-op save must not change the file");
-        assert!(first.ends_with(b"\n"), "the file ends in a newline");
+        assert_eq!(first, second, "a no-op save must not change a file");
+        for (path, bytes) in &first {
+            assert!(
+                bytes.ends_with(b"\n"),
+                "{} ends in a newline",
+                path.display()
+            );
+        }
+    }
+
+    /// A request's own definition is its own file, so editing it cannot touch a
+    /// sibling. That is the whole point of the layout: a diff is one request.
+    #[test]
+    fn each_request_lives_in_its_own_file() {
+        let dir = temp_dir("per-request");
+        let store = unkeyed(&dir).unwrap();
+        store
+            .save_collection(&sample_collection("col-1", "Example"))
+            .unwrap();
+
+        let collection_dir = collection_in(&dir, "example-col1");
+        let request_file = collection_dir
+            .join(REQUESTS_DIR)
+            .join("list-things-req1.json");
+        assert!(
+            request_file.is_file(),
+            "expected {}",
+            request_file.display()
+        );
+        let request: SavedRequest =
+            serde_json::from_slice(&fs::read(&request_file).unwrap()).unwrap();
+        assert_eq!(request.request.url, "https://example.com/things");
+
+        // The tree names the request and does not repeat its definition.
+        let tree = fs::read_to_string(collection_dir.join(COLLECTION_FILE)).unwrap();
+        assert!(tree.contains("req-1"), "the stub is missing:\n{tree}");
+        assert!(
+            !tree.contains("https://example.com/things"),
+            "the request is still inline:\n{tree}"
+        );
+    }
+
+    #[test]
+    fn editing_one_request_leaves_the_other_files_alone() {
+        let dir = temp_dir("per-request-diff");
+        let store = unkeyed(&dir).unwrap();
+        let mut collection = two_requests();
+        store.save_collection(&collection).unwrap();
+        let collection_dir = collection_in(&dir, "example-col1");
+        let before = tracked_files(&collection_dir);
+
+        let CollectionItem::Request(first) = &mut collection.items[0] else {
+            unreachable!();
+        };
+        first.request.url = "https://example.com/a?page=2".to_owned();
+        store.save_collection(&collection).unwrap();
+        let after = tracked_files(&collection_dir);
+
+        assert_eq!(before.len(), after.len(), "the file set changed");
+        for ((path, before), (after_path, after)) in before.iter().zip(&after) {
+            assert_eq!(path, after_path);
+            let edited = path.ends_with("a-reqa.json");
+            assert_eq!(
+                before != after,
+                edited,
+                "{} changed when it should {}",
+                path.display(),
+                if edited { "" } else { "not" }
+            );
+        }
+    }
+
+    /// Two requests in a collection, side by side, with no folder in between.
+    fn two_requests() -> Collection {
+        let mut collection = Collection::new("col-1", "Example");
+        collection.items = vec![
+            CollectionItem::Request(SavedRequest {
+                id: "req-a".to_owned(),
+                name: "A".to_owned(),
+                request: RequestDef::new(Method::Get, "https://example.com/a"),
+            }),
+            CollectionItem::Request(SavedRequest {
+                id: "req-b".to_owned(),
+                name: "B".to_owned(),
+                request: RequestDef::new(Method::Get, "https://example.com/b"),
+            }),
+        ];
+        collection
+    }
+
+    fn request_files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir.join(REQUESTS_DIR))
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn renaming_a_request_moves_its_file_and_removes_the_old_one() {
+        let dir = temp_dir("rename-request");
+        let store = unkeyed(&dir).unwrap();
+        let mut collection = sample_collection("col-1", "Example");
+        store.save_collection(&collection).unwrap();
+
+        let CollectionItem::Folder(folder) = &mut collection.items[0] else {
+            unreachable!();
+        };
+        let CollectionItem::Request(request) = &mut folder.items[0] else {
+            unreachable!();
+        };
+        request.name = "Renamed things".to_owned();
+        store.save_collection(&collection).unwrap();
+
+        let collection_dir = collection_in(&dir, "example-col1");
+        assert_eq!(
+            request_files(&collection_dir),
+            vec!["renamed-things-req1.json".to_owned()]
+        );
+        let collections = store.collections().unwrap();
+        let CollectionItem::Folder(folder) = &collections[0].items[0] else {
+            unreachable!();
+        };
+        let CollectionItem::Request(request) = &folder.items[0] else {
+            unreachable!();
+        };
+        assert_eq!(request.name, "Renamed things");
+        assert_eq!(request.request.url, "https://example.com/things");
+    }
+
+    #[test]
+    fn deleting_a_request_removes_its_file() {
+        let dir = temp_dir("delete-request");
+        let store = unkeyed(&dir).unwrap();
+        let mut collection = two_requests();
+        store.save_collection(&collection).unwrap();
+        collection.items.pop();
+        store.save_collection(&collection).unwrap();
+
+        let collection_dir = collection_in(&dir, "example-col1");
+        assert_eq!(
+            request_files(&collection_dir),
+            vec!["a-reqa.json".to_owned()]
+        );
+        assert_eq!(store.collections().unwrap()[0].items.len(), 1);
+    }
+
+    /// A workspace written before this layout opens and is rewritten once; the
+    /// second open writes nothing, so a failed migration can simply be retried.
+    #[test]
+    fn an_old_workspace_is_migrated_once_when_it_is_opened() {
+        let dir = temp_dir("migrate");
+        let collection_dir = collection_in(&dir, "example-col1");
+        fs::create_dir_all(&collection_dir).unwrap();
+        let legacy = sample_collection("col-1", "Example");
+        write_json(&collection_dir.join(COLLECTION_FILE), &legacy, false).unwrap();
+        // The marker a workspace made from the UI carries.
+        fs::write(dir.join(MARKER_FILE), b"{}\n").unwrap();
+
+        let store = unkeyed(&dir).unwrap();
+        assert_eq!(
+            request_files(&collection_dir),
+            vec!["list-things-req1.json".to_owned()]
+        );
+        let tree = fs::read_to_string(collection_dir.join(COLLECTION_FILE)).unwrap();
+        assert!(
+            !tree.contains("https://example.com/things"),
+            "the request was not moved out:\n{tree}"
+        );
+        let collections = store.collections().unwrap();
+        let CollectionItem::Folder(folder) = &collections[0].items[0] else {
+            unreachable!();
+        };
+        let CollectionItem::Request(request) = &folder.items[0] else {
+            unreachable!();
+        };
+        assert_eq!(request.name, "List things");
+        assert_eq!(request.request.url, "https://example.com/things");
+
+        let marker: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join(MARKER_FILE)).unwrap()).unwrap();
+        assert_eq!(
+            marker["version"], 2,
+            "the marker still names the old layout"
+        );
+
+        // Opening again rewrites nothing.
+        let before = tracked_files(&collection_dir);
+        drop(store);
+        let _again = unkeyed(&dir).unwrap();
+        assert_eq!(before, tracked_files(&collection_dir));
+    }
+
+    #[test]
+    fn the_marker_keeps_keys_it_does_not_own() {
+        let dir = temp_dir("marker-keys");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(MARKER_FILE),
+            b"{\"name\": \"api\", \"team\": \"core\"}\n",
+        )
+        .unwrap();
+
+        let _store = unkeyed(&dir).unwrap();
+        let marker: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join(MARKER_FILE)).unwrap()).unwrap();
+        assert_eq!(marker["version"], 2);
+        assert_eq!(marker["name"], "api");
+        assert_eq!(marker["team"], "core");
+    }
+
+    #[test]
+    fn a_newer_layout_is_refused_rather_than_read() {
+        let dir = temp_dir("marker-newer");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(MARKER_FILE), b"{\"version\": 3}\n").unwrap();
+
+        let error = unkeyed(&dir)
+            .err()
+            .expect("a newer format should not open")
+            .to_string();
+        assert!(error.contains("format 3"), "{error}");
+    }
+
+    /// A file this build cannot parse may be a hand edit: it is named, left out
+    /// of the tree, and never deleted by a later save.
+    #[test]
+    fn an_unreadable_request_file_is_kept_when_the_collection_is_saved() {
+        let dir = temp_dir("unreadable-request");
+        let store = unkeyed(&dir).unwrap();
+        store.save_collection(&two_requests()).unwrap();
+        let collection_dir = collection_in(&dir, "example-col1");
+        let broken = collection_dir.join(REQUESTS_DIR).join("b-reqb.json");
+        fs::write(&broken, b"not json\n").unwrap();
+
+        let read_back = store.collections().unwrap();
+        assert_eq!(read_back[0].items.len(), 1, "the readable request survives");
+        store.save_collection(&read_back[0]).unwrap();
+
+        assert_eq!(fs::read(&broken).unwrap(), b"not json\n");
+        assert_eq!(
+            request_files(&collection_dir),
+            vec!["a-reqa.json".to_owned(), "b-reqb.json".to_owned()],
+            "the unreadable file is kept, not pruned"
+        );
     }
 
     #[test]
@@ -1577,11 +2197,8 @@ mod tests {
             store.save_collection(&collection).unwrap();
         }
 
-        let file = dir
-            .join(COLLECTIONS_DIR)
-            .join("example-col1")
-            .join(COLLECTION_FILE);
-        let tracked = fs::read_to_string(&file).unwrap();
+        let collection_dir = collection_in(&dir, "example-col1");
+        let tracked = tracked_text(&collection_dir);
         assert!(!tracked.contains("shared-secret"), "leaked:\n{tracked}");
         assert!(tracked.contains(crypto::PREFIX));
         assert!(
@@ -1610,7 +2227,7 @@ mod tests {
         ));
 
         // A clone without the key leaves the ciphertext alone on the next save.
-        let before = fs::read(&file).unwrap();
+        let before = tracked_files(&collection_dir);
         let stranger =
             FolderStore::with_keys(&dir, Arc::new(MemoryStore::new()), Some(LOCAL_KEY), None)
                 .unwrap();
@@ -1618,7 +2235,7 @@ mod tests {
         stranger.save_collection(&read_back[0]).unwrap();
         assert_eq!(
             before,
-            fs::read(&file).unwrap(),
+            tracked_files(&collection_dir),
             "a stranger's save must not rewrite the sealed secret"
         );
     }
@@ -1679,11 +2296,8 @@ mod tests {
             store.save_collection(&collection).unwrap();
         }
 
-        let file = dir
-            .join(COLLECTIONS_DIR)
-            .join("example-col1")
-            .join(COLLECTION_FILE);
-        let on_disk = fs::read_to_string(&file).unwrap();
+        let collection_dir = collection_in(&dir, "example-col1");
+        let on_disk = tracked_text(&collection_dir);
         assert!(
             !on_disk.contains("super-secret-token"),
             "the tracked file leaked the token:\n{on_disk}"
@@ -1731,11 +2345,7 @@ mod tests {
         let store = unkeyed(&dir).unwrap();
         store.save_collection(&collection).unwrap();
 
-        let file = dir
-            .join(COLLECTIONS_DIR)
-            .join("example-col1")
-            .join(COLLECTION_FILE);
-        let on_disk = fs::read_to_string(&file).unwrap();
+        let on_disk = tracked_text(&collection_in(&dir, "example-col1"));
         assert!(on_disk.contains("{{TOKEN}}"), "templating was clobbered");
     }
 
@@ -1776,11 +2386,7 @@ mod tests {
             store.save_collection(&collection).unwrap();
         }
 
-        let file = dir
-            .join(COLLECTIONS_DIR)
-            .join("example-col1")
-            .join(COLLECTION_FILE);
-        let on_disk = fs::read_to_string(&file).unwrap();
+        let on_disk = tracked_text(&collection_in(&dir, "example-col1"));
         assert!(!on_disk.contains("header-secret"), "leaked:\n{on_disk}");
         assert!(!on_disk.contains("param-secret"), "leaked:\n{on_disk}");
         assert!(!on_disk.contains("form-secret"), "leaked:\n{on_disk}");
@@ -1871,13 +2477,10 @@ mod tests {
 
         let store = unkeyed(&dir).unwrap();
         store.save_collection(&collection).unwrap();
-        let file = dir
-            .join(COLLECTIONS_DIR)
-            .join("example-col1")
-            .join(COLLECTION_FILE);
-        let first = fs::read(&file).unwrap();
+        let collection_dir = collection_in(&dir, "example-col1");
+        let first = tracked_files(&collection_dir);
         store.save_collection(&collection).unwrap();
-        let second = fs::read(&file).unwrap();
+        let second = tracked_files(&collection_dir);
         assert_eq!(first, second, "a re-save produced a diff");
     }
 

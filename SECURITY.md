@@ -42,10 +42,10 @@ patched; upgrade instead.
   on a pull request or a release; bumping an action is an edit that shows up in
   review, and the tag comment is what a dependency tool reads.
 - **Workspace files separate structure from secrets.** In a folder workspace the
-  tracked files (`collection.json`, `environments/*.json`) hold structure with
-  secret values redacted; the real values live in `restbook.local.json` and the
-  history in `.restbook/history.jsonl`. The app writes a `.gitignore` that
-  excludes both.
+  tracked files (`collection.json`, `requests/*.json`, `environments/*.json`)
+  hold structure with secret values redacted; the real values live in
+  `restbook.local.json` and the history in `.restbook/`, both of which the app's
+  generated `.gitignore` excludes.
 - **Imports are bounded.** A file over 32 MB is refused before it is read, and a
   malformed file changes nothing in the store.
 
