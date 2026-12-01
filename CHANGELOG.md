@@ -24,6 +24,22 @@ Contributors and pull requests are added to the release page by `release.yml`;
 do not write them here.
 -->
 
+## 0.3.3
+
+- **A request can reuse a value from another response.** `{{chain:Login.token}}`
+  fills in a value the named request returned, sending that request first when it
+  has not run yet, so a token minted by one endpoint can authenticate another
+  without copying it into an environment.
+- **A value from a response can be picked, not typed.** The URL field's `{{` list
+  ends with *Insert from a response…*, which shows every value the responses you
+  have open contain and writes the reference for you.
+- **Digest authentication.** A request can sign in to a server that answers with
+  a challenge instead of accepting a header, so the password never goes on the
+  wire.
+- **A query string typed into the URL becomes Params rows.** Leaving the URL
+  field moves the pairs into the table, so the tab shows what will be sent
+  instead of claiming there are none.
+
 ## 0.3.2
 
 - **Secrets in a workspace are encrypted.** A workspace's real values, global
