@@ -441,6 +441,21 @@ A format that can also write gets an `export` in its module plus a variant in
 requests survive. Add a `devcli import` run to the plan's "exercised by devcli"
 check while you are there.
 
+### Re-import a document over a collection
+
+`openapi::reimport(text, &collection)` applies a document to the collection it
+already created, where `parse` would make a second one. It returns the merged
+collection plus a `Change` per operation it added or filled — the change set a
+dialog shows before the caller saves.
+
+The merge only ever adds, and that is what makes it safe. An operation is matched
+by method and path (with and without the server's base path, so a templated host
+still matches), and a matched request only gains what it lacks: a required query
+row, or a body when it has none. A name, an auth setting, a timeout, a row it
+already has whatever its value, a body it already has, and a request the document
+no longer describes are all left alone. A second import of the same document
+therefore changes nothing at all, and a re-import cannot be how an edit is lost.
+
 `import::export` redacts before it dispatches, so every format behaves the same:
 `ExportOptions::default()` replaces each credential with `secrets::REDACTED`, and
 `include_secrets` is the caller's explicit opt-out. Which fields hold a
