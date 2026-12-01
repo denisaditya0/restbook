@@ -167,9 +167,8 @@ pub struct BulkImport {
     /// Names that were already present when the caller started saving.
     pub duplicates: Vec<String>,
     pub skipped: Vec<Skip>,
-    /// Things that were imported but need the user's attention — an inherited
-    /// auth with nothing to inherit from, for example. Not a skip: the request
-    /// is in the result.
+    /// Things that were imported but need the user's attention. Not a skip:
+    /// the request is in the result.
     pub notes: Vec<Skip>,
 }
 

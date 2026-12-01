@@ -7,13 +7,7 @@ this click land", and this file owns "what still feels unfinished".
 Every item names the code that makes it true, so an item that gets fixed can be
 checked off without re-deriving it. Items are ordered by user pain, not by size.
 
-**Status:** the items still open are **1.13** (a duplicate tab can inherit the
-source's history origin), **3.6** (a tab does not reveal its row), **3.13**
-(per-tab view state is never pruned), **5.4** (collection verbs live in the
-window menu), **6.3** (the `restbook-ui` crate split) and **6.6** (two type
-scales that disagree). Open work, including those, is tracked in
-[`01-milestones.md`](01-milestones.md). The per-item text below is the record of
-what was wrong and what fixed it.
+**Status:** the items still open are **3.6** (a tab does not reveal its row, in `0.2.7`), **3.13** (per-tab view state is never pruned, recorded open on purpose), **6.3** (the `restbook-ui` crate split, deliberate) and **6.6** (two type scales that disagree, in `0.1.11`). Open work, including those, is tracked in [`01-milestones.md`](01-milestones.md). The per-item text below is the record of what was wrong and what fixed it.
 
 Priority:
 
@@ -39,6 +33,7 @@ Priority:
 | 1.10 Next/Previous tab bindings | `NextTab`, `PreviousTab`, `Workspace::select_relative` |
 | 1.11 Tab tooltip with method + URL | `RequestPanel::render_tab_strip` |
 | 1.12 Overflow tab list | `RequestPanel::render_tab_strip` |
+| 1.13 A duplicated tab inherits its source's history origin | `Tab::copy_of`, `Workspace::duplicate_tab` → `adopt_active` |
 | 2.1 Separate modified vs would-lose-content | `is_unsaved`, `close_needs_confirmation` |
 | 2.2 Quit warns about dirty saved-origin tabs, with a remembered choice | `Workspace::close_window`, `Workspace::finish_quit` |
 | 2.3 Save As for a bound tab | `Workspace::save_active_as`, `SaveRequestAs` |
@@ -58,6 +53,7 @@ Priority:
 | 5.1 Palette matches shortcuts | `CommandItem::keywords` |
 | 5.2 Settings keybinding | `OpenSettings`, `secondary-,` |
 | 5.3 Close-window policy documented | `docs/12-keyboard-shortcuts.md` |
+| 5.4 Collection verbs in the window menu | `CollectionsPanel::render_actions`, the `Command` table's menu slots |
 | 6.1 Interactive preview | `src/preview.rs`, `--preview <pane>\|all` |
 | 6.2 Deterministic element tree | `preview::tree` / `write_tree` |
 | 6.4 Documented fast loop | `05-ui-guide.md` "The fast loop" |
@@ -203,15 +199,14 @@ Refs: `RequestPanel::render_tab_strip`.
 
 ### 1.13 A duplicated tab inherits its source's history origin — **P3**
 
-`Tab::copy_of` clears `node` and `draft`, so the copy is unbound, but
-`Workspace::duplicate_tab` also copies the source document's `origin`. A send
-from the copy before any tab switch therefore records history against the
-source's `Draft{id}` (or its node), and the source and copy share one owner.
+Closed. `Tab::copy_of` clears `node` and `draft`, so the copy's own `origin()`
+is `Standalone`, and `duplicate_tab` adopts it through `adopt_active`, which
+writes `document.origin = tab.origin()` before any send can read the document.
+The source's origin is still copied into the new document and immediately
+overwritten; only that redundant read remains.
 
-**Fix:** reset the copy's `document.origin` to `Origin::Standalone` (the
-`tab.origin()` the next switch would adopt anyway) when the document is built.
-
-Refs: `crates/app/src/workspace/tabs.rs` (`Tab::copy_of`, `duplicate_tab`).
+Refs: `crates/app/src/workspace/tabs.rs` (`Tab::copy_of`, `duplicate_tab`,
+`adopt_active`).
 
 ## 2. Dirty / unsaved semantics
 

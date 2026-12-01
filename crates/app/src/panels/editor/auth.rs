@@ -1,4 +1,5 @@
-//! The Auth tab: none, an inherited scheme, basic, bearer, or an API key.
+//! The Auth tab: none, an inherited scheme, basic, bearer, an API key, or OAuth
+//! 2.0.
 
 use gpui_kit::component::button::*;
 use gpui_kit::component::checkbox::Checkbox;

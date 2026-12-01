@@ -486,12 +486,16 @@ and a single-panel region suppresses its title bar entirely.
 - The editor below the URL bar has **Params**, **Headers**, **Body**, and **Auth**
   tabs with per-tab counts, all writing into one `RequestDef`:
   - Params and headers are key/value tables with per-row enable/disable. The
-    Headers tab also has a collapsed **Default headers** section listing what the
-    client adds on every send (`Content-Type`, `Accept`, `Accept-Encoding`,
-    `User-Agent`); a row with the same name overrides one.
+    Headers tab carries two collapsed sections beneath the table: **Collection
+    headers (N)**, the enabled rows the request's collection contributes, and
+    **Default headers (N)**, what the client adds on every send (`Content-Type`,
+    `Accept`, `Accept-Encoding`, `User-Agent`). A request row with the same name
+    overrides either, and a section disappears when it has nothing left to show.
   - Body is none, raw (JSON/XML/text/HTML language presets), or form-urlencoded.
     The raw language picks the `Content-Type`; it is not a separate header.
-  - Auth is none, basic, bearer, or an API key (header or query string).
+  - Auth is none, inherit (the request's collection), basic, bearer, an API key
+    (header or query string), or OAuth 2.0 (authorization code with PKCE, or
+    client credentials).
 
   Only what is on screen is sent: the editor state is folded into the
   `RequestDef` immediately before every send.
