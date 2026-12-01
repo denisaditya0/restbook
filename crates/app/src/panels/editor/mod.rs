@@ -356,6 +356,26 @@ impl RequestEditor {
             .update(cx, |state, cx| state.insert(text, window, cx));
     }
 
+    /// Move the URL's query string into the params table, when it survives the
+    /// trip byte for byte.
+    ///
+    /// Blur is the committed-edit moment: syncing per keystroke would fight the
+    /// caret, and syncing on send would be too late to show the rows. Pairs are
+    /// appended, so a sync never reorders what is already in the table.
+    pub(crate) fn sync_url_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self.url_value(cx);
+        let Some((stripped, pairs)) = restbook_core::query::split(&url) else {
+            return;
+        };
+
+        let mut rows = self.params.to_kv(cx);
+        rows.extend(pairs.into_iter().map(|(key, value)| Kv::new(key, value)));
+        self.params.replace(&rows, &self.variables, window, cx);
+        self.url
+            .update(cx, |state, cx| state.set_value(stripped, window, cx));
+        cx.notify();
+    }
+
     /// Whether a stored request or URL is still waiting for the next render.
     /// While one is queued the widgets are the *previous* request, so folding
     /// them into the document would undo the adoption for a frame — and the
@@ -975,6 +995,55 @@ mod enter_tests {
             });
         });
         (editor, cx)
+    }
+
+    /// The Params tab renders the params list, so a query typed into the URL has
+    /// to move there on blur or the table contradicts what will be sent.
+    #[gpui_kit::test]
+    fn leaving_the_url_moves_its_query_into_params(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let variables =
+            cx.update(|cx| cx.new(|cx| Variables::new(Arc::new(MemoryStore::new()), cx)));
+        let mut built = None;
+        let (_view, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| RequestEditor::new(variables.clone(), window, cx));
+            built = Some(editor.clone());
+            BodyTab { editor }
+        });
+        let editor = built.expect("the view built the editor");
+
+        let sync = |url: &str, cx: &mut VisualTestContext| {
+            let url = url.to_owned();
+            cx.update(|window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor
+                        .url
+                        .update(cx, |state, cx| state.set_value(url, window, cx));
+                    editor.sync_url_query(window, cx);
+                });
+            });
+        };
+
+        sync("https://api.test/x?mpeNumber=1&page=2", cx);
+        cx.update(|_, cx| {
+            let editor = editor.read(cx);
+            assert_eq!(editor.url_value(cx), "https://api.test/x");
+            let rows = editor.params.to_kv(cx);
+            assert_eq!(
+                rows.iter()
+                    .map(|row| (row.key.as_str(), row.value.as_str()))
+                    .collect::<Vec<_>>(),
+                vec![("mpeNumber", "1"), ("page", "2")]
+            );
+            assert!(rows.iter().all(|row| row.enabled));
+        });
+
+        // A segment without `=` would come back as `flag=`, so the URL is left
+        // as typed rather than rewritten.
+        sync("https://api.test/y?flag", cx);
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).url_value(cx), "https://api.test/y?flag");
+        });
     }
 
     /// The interceptor must not take a newline away: with no reference under

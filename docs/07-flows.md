@@ -392,8 +392,13 @@ Five tabs, from the `EditorTab` enum: **Params, Headers, Body, Auth, Settings**.
 | Auth | kind strip: None / Inherit / Basic / Bearer / API key / OAuth 2.0; Inherit names the collection's auth, or says the collection sets none; API key has a "query string" checkbox; OAuth 2.0 picks a grant and carries the client, authorize, and token fields |
 | Settings | timeout, follow-redirects, insecure TLS |
 
-The table shows `RequestDef.params` only. A query string typed into the URL row
-is sent as-is and does not appear here; the two are not reconciled (3.12).
+The table shows `RequestDef.params`. A query string typed into the URL row moves
+here when the URL field loses focus — the committed-edit moment — so the rows are
+what will be sent: the URL keeps its path and fragment, the pairs are appended to
+the table, and an escape is decoded on the way in so `prepare()` can re-encode
+it. A query that would not survive that trip byte for byte is left on the URL
+instead: a segment without `=`, a `+` (it would come back as `%20`), or an
+escape that is not `%XX`.
 
 Inherited rows are displayed, never copied: a row the request defines wins over
 the collection's header of the same name, which wins over an engine default, all

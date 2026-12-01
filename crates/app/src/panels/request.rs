@@ -411,6 +411,14 @@ impl RequestPanel {
                 }
                 InputEvent::Blur => {
                     this.url_popup.close();
+                    // Leaving the field commits the edit: a query string typed
+                    // into the URL becomes params rows, the way Postman and
+                    // Bruno treat it, so the Params tab stops reading "No rows
+                    // yet" over a request that carries a query.
+                    let editor = this.editor.clone();
+                    window.defer(cx, move |window, cx| {
+                        editor.update(cx, |editor, cx| editor.sync_url_query(window, cx));
+                    });
                     cx.notify();
                 }
                 InputEvent::Focus => {}
