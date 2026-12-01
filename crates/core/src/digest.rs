@@ -49,6 +49,10 @@ impl Algorithm {
         matches!(self, Algorithm::Md5Sess | Algorithm::Sha256Sess)
     }
 
+    /// The hash RFC 7616 names. MD5 is weak for *storing* a password, which is
+    /// not what this is: the digest is the on-the-wire proof for one nonce, and
+    /// the server keeps its own `HA1`. A scanner flags it anyway; the protocol
+    /// leaves no choice.
     fn hash(self, input: &[u8]) -> String {
         match self {
             Algorithm::Md5 | Algorithm::Md5Sess => hex(&Md5::digest(input)),
