@@ -82,8 +82,9 @@ enum Command {
 
     /// Read a supported file and write it into a folder workspace on disk.
     ///
-    /// This is the Git-friendly shape: one file per collection, with the
-    /// workspace marker, a `.gitignore`, and history kept out of the tree.
+    /// This is the Git-friendly shape: one file per request under its
+    /// collection, with the workspace marker, a `.gitignore`, and history kept
+    /// out of the tree.
     Export {
         /// The file to read. `-` reads standard input.
         file: PathBuf,

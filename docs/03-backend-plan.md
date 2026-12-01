@@ -185,19 +185,34 @@ entry, applies the key, writes a history entry, and searches it back.
 
 ### Sharing a workspace
 
-A workspace is a **directory that is a Git repository**, one file per
-collection, so a team can share requests without sharing history:
+A workspace is a **directory that is a Git repository**, one file per request,
+so a team can share requests without sharing history and a diff is one request:
 
 ```
 api/
-  restbook.json                 marker: "this is a workspace"
+  restbook.json                 marker: "this is a workspace", with the layout version
   .gitignore                    written once, never overwritten
-  collections/<slug>/collection.json   tracked: folders, requests
+  collections/<slug>/collection.json        tracked: collection settings and the item tree
+  collections/<slug>/requests/<name>-<id8>.json  tracked: one saved request
   environments/<slug>.json            tracked: non-secret vars
   restbook.local.json           gitignored, encrypted: active env, globals, drafts
   .restbook/history.db          gitignored, encrypted: every send with its body
   .restbook/history.db-wal      gitignored: SQLCipher's encrypted journal
 ```
+
+`collection.json` holds the folder tree and, for each request, only its id; the
+`SavedRequest` itself is a file under `requests/`. A request is looked up by the
+id inside it rather than by its file name, so renaming one moves a file and
+edits nothing else, and moving one between folders rewrites only the tree. A
+request that is deleted or renamed leaves no stale file behind. A file this build
+cannot parse is named and left out of the tree, never deleted by a later save.
+
+A workspace written before this layout (requests inline in `collection.json`,
+marker version 1) is migrated when it is opened: each request is written out and
+the tree is rewritten once. The migration decides by shape, so it is idempotent
+and an interrupted run is finished by the next open, and the marker is only
+bumped after it succeeds. A marker naming a newer version than this build reads
+is refused rather than reopened in the wrong shape.
 
 History in a workspace is the same `SqlcipherStore` the data directory uses, so
 it is encrypted with the same key from the OS keyring, and a send leaves no
