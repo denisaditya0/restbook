@@ -443,6 +443,14 @@ check while you are there.
 
 ### Re-import a document over a collection
 
+**OpenAPI only.** A spec describes operations, so `method` plus the path is a
+stable identity and "this document, read again" has a meaning. The other formats
+describe requests and mint a new id for each one on every parse, so a second
+import of a Postman, curl, Bruno, or HAR file is a second copy of those requests —
+that stays the plain import into a chosen collection. The bundle carries ids of
+its own, so it is a restore rather than a merge. An affordance for re-import must
+not be offered on any format but OpenAPI.
+
 `openapi::reimport(text, &collection)` applies a document to the collection it
 already created, where `parse` would make a second one. It returns the merged
 collection plus a `Change` per operation it added or filled — the change set a
