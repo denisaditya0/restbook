@@ -76,7 +76,7 @@ not do; the app's full directory tree is in
 | `ReqwestTransport` | `transport` | `crates/transport/src/` | `lib.rs` | reqwest adapter, client cache, shared cookie jar, tokio runtime |
 | `ResponseRecord` / `ResponseBody` | `core` | `crates/core/src/` | `model.rs` | what came back; `Memory` bytes or a `File` body |
 | `Store` trait | `core` | `crates/core/src/` | `store.rs` | `Store`, `HistoryEntry`, `HistoryHit`, `Origin`, `Draft` |
-| Store implementations | `store` | `crates/store/src/` | `lib.rs`, `jsonl.rs`, `folder.rs`, `sqlcipher/` | memory, plaintext JSONL, folder workspace, encrypted database |
+| Store implementations | `store` | `crates/store/src/` | `lib.rs`, `jsonl.rs`, `folder/`, `sqlcipher/` | memory, plaintext JSONL, folder workspace, encrypted database |
 | Headless harness | `devcli` | `crates/devcli/src/` | `main.rs` | `send` / `history` / `import` / `export` over the pipeline |
 | Import adapters | `core` | `crates/core/src/import/` | `curl.rs`, `har.rs`, `postman.rs`, `openapi.rs` | a foreign format → `RequestDef` |
 | Errors | `core` | `crates/core/src/` | `error.rs` | typed failures the UI renders verbatim |
