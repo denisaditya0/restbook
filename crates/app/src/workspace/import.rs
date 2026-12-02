@@ -20,7 +20,7 @@ use restbook_core::import::{self, BulkImport, ImportFormat, Options, Skip};
 use restbook_core::{Collection, CollectionItem, Store};
 
 use crate::notice::Notice;
-use crate::panels::collections::{import_into, Destination, ImportOutcome};
+use crate::panels::collections::{import_into, Destination, DestinationRow, ImportOutcome};
 use crate::theme::{Metrics, Palette};
 
 use super::destination_picker::{
@@ -38,6 +38,34 @@ pub(super) struct PendingImport {
     /// compare operations, and only a spec describes operations that can be
     /// matched a second time, so every other format keeps `None`.
     document: Option<Arc<str>>,
+}
+
+/// The destination the import picker opens on.
+///
+/// An OpenAPI document whose title is a collection already in the workspace is
+/// almost always that collection's spec read again, so the picker opens on it:
+/// the confirm then reaches the review dialog instead of reporting a duplicate
+/// name with nothing to do about it. Every other file, and a name that is not
+/// there, still opens on *New collection(s)*, and the row stays one pick away.
+fn starting_destination(
+    document: Option<&Arc<str>>,
+    parsed: &BulkImport,
+    rows: &[DestinationRow],
+) -> DestinationChoice {
+    if document.is_none() {
+        return DestinationChoice::New;
+    }
+    let Some(name) = parsed
+        .collections
+        .first()
+        .map(|collection| &collection.name)
+    else {
+        return DestinationChoice::New;
+    };
+    rows.iter()
+        .find(|row| row.target.folders.is_empty() && &row.label == name)
+        .map(|row| DestinationChoice::Existing(row.target.clone()))
+        .unwrap_or(DestinationChoice::New)
 }
 
 /// The document this import would apply to `target`, when it is a re-import.
@@ -569,16 +597,9 @@ impl Workspace {
         let requests = pending.parsed.request_count();
         let collections = pending.parsed.collections.len();
 
-        // The default is today's behavior — import as new collections — so the
-        // picker opens on that row.
         let rows = self.panes.collections.read(cx).destinations();
-        let select = open_destination_select(
-            &rows,
-            Some("New collection(s)"),
-            DestinationChoice::New,
-            window,
-            cx,
-        );
+        let initial = starting_destination(pending.document.as_ref(), &pending.parsed, &rows);
+        let select = open_destination_select(&rows, Some("New collection(s)"), initial, window, cx);
 
         let workspace = cx.entity();
         let palette = Palette::new(cx);
@@ -781,8 +802,9 @@ mod tests {
     // Named imports rather than `super::*`: the parent module glob-imports
     // `gpui_kit::*`, and that macro set shadows `#[test]`.
     use super::super::reimport::save_plan;
-    use super::{land, parse, reimport_target, Report};
-    use crate::panels::collections::Destination;
+    use super::{land, parse, reimport_target, starting_destination, Report};
+    use crate::panels::collections::{Destination, DestinationRow};
+    use crate::workspace::destination_picker::DestinationChoice;
     use restbook_core::import::openapi;
     use restbook_core::{Collection, CollectionItem, Store as _};
     use restbook_store::MemoryStore;
@@ -1017,6 +1039,49 @@ mod tests {
 
         let plan = openapi::reimport(SPEC, &collection).unwrap();
         assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+    }
+
+    fn rows_named(names: &[&str]) -> Vec<DestinationRow> {
+        names
+            .iter()
+            .map(|name| DestinationRow {
+                label: (*name).to_owned(),
+                target: Destination {
+                    collection: format!("id-{name}"),
+                    folders: Vec::new(),
+                },
+            })
+            .collect()
+    }
+
+    /// The import that reported "1 already present" was the default landing on a
+    /// name collision. A spec that names a collection opens on that collection,
+    /// so the confirm reaches the review instead.
+    #[test]
+    fn a_spec_named_like_a_collection_opens_the_picker_on_it() {
+        let document: Arc<str> = Arc::from(SPEC);
+        let parsed = parse("acme.json", SPEC).unwrap().import;
+        let rows = rows_named(&["Other", "Acme"]);
+
+        match starting_destination(Some(&document), &parsed, &rows) {
+            DestinationChoice::Existing(destination) => {
+                assert_eq!(destination.collection, "id-Acme")
+            }
+            DestinationChoice::New => panic!("the collection was not chosen"),
+        }
+    }
+
+    #[test]
+    fn the_picker_opens_on_a_new_collection_without_a_match_or_a_spec() {
+        let document: Arc<str> = Arc::from(SPEC);
+        let parsed = parse("acme.json", SPEC).unwrap().import;
+
+        // No collection of that name: nothing to update.
+        let rows = rows_named(&["Other"]);
+        assert!(starting_destination(Some(&document), &parsed, &rows).is_new());
+
+        // Not a spec: the plain import is the only behaviour.
+        assert!(starting_destination(None, &parsed, &rows_named(&["Acme"])).is_new());
     }
 
     /// A spec aimed at a folder is not a re-import: the folder is where the user
