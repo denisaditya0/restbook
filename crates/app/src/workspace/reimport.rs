@@ -14,7 +14,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, WindowExt as _};
 use gpui_kit::*;
 
-use restbook_core::import::openapi::{self, ChangeKind, Filled, Reimport};
+use restbook_core::import::openapi::{self, Change, ChangeKind, Filled, Reimport};
 use restbook_core::{Collection, Store};
 
 use crate::notice::Notice;
@@ -51,26 +51,16 @@ impl PendingReimport {
         summary_of(&self.plan, &self.selected)
     }
 
-    /// How many operations the review shows in full; the rest are covered by
-    /// select-all, and the dialog counts them.
-    fn rows(&self) -> Vec<String> {
-        self.plan
-            .changes
-            .iter()
-            .take(REPORT_ROW_LIMIT)
-            .map(|change| {
-                let what = match &change.kind {
-                    ChangeKind::Added => "new".to_owned(),
-                    ChangeKind::Updated(parts) => format!("filled in {}", parts_of(parts)),
-                };
-                format!(
-                    "{} {} · {} — {what}",
-                    change.method.as_str(),
-                    change.path,
-                    change.name
-                )
-            })
-            .collect()
+    /// The quiet line under the title: the file, and what is still ticked.
+    /// Saying "nothing selected" keeps the line from collapsing when every box
+    /// is cleared.
+    fn subtitle(&self) -> String {
+        let summary = if self.selected_count() == 0 {
+            "nothing selected".to_owned()
+        } else {
+            self.summary()
+        };
+        format!("{:?} · {summary}", self.file)
     }
 
     fn total(&self) -> usize {
@@ -139,6 +129,89 @@ fn summary_of(plan: &Reimport, accepted: &[bool]) -> String {
     parts.join(", ")
 }
 
+/// One operation in the review: its tick, its method and path (the identity the
+/// document was matched by), the request name under it, and a pill naming what
+/// the row would write.
+fn change_row(
+    index: usize,
+    change: &Change,
+    selected: bool,
+    workspace: &Entity<Workspace>,
+    palette: &Palette,
+    metrics: Metrics,
+) -> AnyElement {
+    let mut path = div()
+        .text_sm()
+        .truncate()
+        .font_family(palette.mono_font.clone());
+    let mut name = div().text_xs().truncate();
+    if selected {
+        path = path.text_color(palette.foreground);
+        name = name.text_color(palette.muted);
+    } else {
+        path = path.text_color(palette.subtle);
+        name = name.text_color(palette.subtle);
+    }
+
+    // The pill says what the change is in words; the tint only reinforces it.
+    let (label, tint) = match &change.kind {
+        ChangeKind::Added => ("New".to_owned(), palette.success),
+        ChangeKind::Updated(parts) => (format!("+ {}", parts_of(parts)), palette.warning),
+    };
+    let pill = div()
+        .flex_none()
+        .px(px(metrics.space_xs))
+        .py(px(1.))
+        .rounded_sm()
+        .bg(palette.list_hover)
+        .text_size(px(metrics.font_badge))
+        .text_color(tint)
+        .child(label);
+
+    h_flex()
+        .gap(px(metrics.space_sm))
+        .items_center()
+        .py(px(metrics.space_1p5))
+        .child(
+            Checkbox::new(("reimport-row", index))
+                .checked(selected)
+                .on_change({
+                    let workspace = workspace.clone();
+                    move |checked: &bool, _, cx| {
+                        workspace.update(cx, |this, cx| {
+                            if let Some(pending) = this.reimport_pending.as_mut() {
+                                pending.set(index, *checked);
+                            }
+                            cx.notify();
+                        });
+                    }
+                }),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    h_flex()
+                        .gap(px(metrics.space_xs))
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(metrics.font_badge))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.method(change.method))
+                                .child(change.method.as_str()),
+                        )
+                        .child(path.child(change.path.clone())),
+                )
+                .child(name.child(change.name.clone())),
+        )
+        .child(pill)
+        .into_any_element()
+}
+
 /// The change rows, capped the way the import report is, because a document can
 /// name thousands of operations and one line each will not do.
 ///
@@ -146,52 +219,35 @@ fn summary_of(plan: &Reimport, accepted: &[bool]) -> String {
 /// cap, which is why the dialog counts the rest.
 fn changes_list(
     pending: &PendingReimport,
-    rows: &[String],
     workspace: &Entity<Workspace>,
     palette: &Palette,
     metrics: Metrics,
 ) -> AnyElement {
     let mut list = v_flex().gap(px(metrics.space_xs));
-    for (index, row) in rows.iter().enumerate() {
-        let selected = pending.is_selected(index);
-        // A declined row reads quieter than an accepted one, so the list shows
-        // the decision without relying on the box alone.
-        let mut text = div().text_sm().flex_1();
-        if !selected {
-            text = text.text_color(palette.muted);
-        }
-        list = list.child(
-            h_flex()
-                .gap(px(metrics.space_xs))
-                .items_center()
-                .child(
-                    Checkbox::new(("reimport-row", index))
-                        .checked(selected)
-                        .on_change({
-                            let workspace = workspace.clone();
-                            move |checked: &bool, _, cx| {
-                                workspace.update(cx, |this, cx| {
-                                    if let Some(pending) = this.reimport_pending.as_mut() {
-                                        pending.set(index, *checked);
-                                    }
-                                    cx.notify();
-                                });
-                            }
-                        }),
-                )
-                .child(text.child(row.clone())),
-        );
+    for (index, change) in pending
+        .plan
+        .changes
+        .iter()
+        .take(REPORT_ROW_LIMIT)
+        .enumerate()
+    {
+        list = list.child(change_row(
+            index,
+            change,
+            pending.is_selected(index),
+            workspace,
+            palette,
+            metrics,
+        ));
     }
-    if rows.len() < pending.total() {
-        list = list.child(
-            div()
-                .text_sm()
-                .text_color(palette.muted)
-                .child(format!("and {} more", pending.total() - rows.len())),
-        );
+    if pending.total() > REPORT_ROW_LIMIT {
+        list = list.child(div().text_xs().text_color(palette.subtle).child(format!(
+            "and {} more, covered by Select all",
+            pending.total() - REPORT_ROW_LIMIT
+        )));
     }
     div()
-        .max_h(px(metrics.row_height * 14.))
+        .max_h(px(metrics.row_height * 8.))
         .overflow_y_scrollbar()
         .child(list)
         .into_any_element()
@@ -331,12 +387,7 @@ impl Workspace {
                 return dialog;
             };
             let title = format!("Update {:?}?", pending.plan.collection.name);
-            let summary = pending.summary();
-            let source = format!(
-                "From {:?}. Only missing rows and bodies are added; nothing is overwritten.",
-                pending.file
-            );
-            let rows = pending.rows();
+            let subtitle = pending.subtitle();
             let total = pending.total();
             let selected = pending.selected_count();
             let all = pending.all_selected();
@@ -357,15 +408,16 @@ impl Workspace {
                         });
                     }
                 });
-            let mut header = h_flex().items_center().justify_between().child(select_all);
-            if selected < total {
-                header = header.child(
+            let toolbar = h_flex()
+                .items_center()
+                .justify_between()
+                .child(select_all)
+                .child(
                     div()
                         .text_xs()
                         .text_color(palette.muted)
                         .child(format!("{selected} of {total} selected")),
                 );
-            }
 
             let cancel_workspace = workspace.clone();
             let cancel = Button::new("reimport-cancel")
@@ -397,10 +449,12 @@ impl Workspace {
                     v_flex()
                         .gap(px(metrics.space_sm))
                         .py(px(metrics.space_sm))
-                        .child(header)
-                        .child(div().text_sm().text_color(palette.muted).child(summary))
-                        .child(div().text_xs().text_color(palette.muted).child(source))
-                        .child(changes_list(pending, &rows, &workspace, &palette, metrics)),
+                        .child(div().text_xs().text_color(palette.subtle).child(subtitle))
+                        .child(toolbar)
+                        .child(changes_list(pending, &workspace, &palette, metrics))
+                        .child(div().text_xs().text_color(palette.subtle).child(
+                            "Only missing rows and bodies are added; nothing is overwritten.",
+                        )),
                 )
                 .footer(DialogFooter::new().child(cancel).child(update))
                 .on_ok({
