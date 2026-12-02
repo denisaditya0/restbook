@@ -454,7 +454,11 @@ not be offered on any format but OpenAPI.
 `openapi::reimport(text, &collection)` applies a document to the collection it
 already created, where `parse` would make a second one. It returns the merged
 collection plus a `Change` per operation it added or filled — the change set a
-dialog shows before the caller saves.
+dialog shows before the caller saves. A change carries the id of the request it
+writes and the request as it was, so `Reimport::apply(&accepted)` writes only the
+accepted rows: a declined fill is put back and a declined new operation is
+removed. Only an explicit `true` accepts, so a caller that passes nothing writes
+nothing.
 
 The merge only ever adds, and that is what makes it safe. An operation is matched
 by method and path (with and without the server's base path, so a templated host

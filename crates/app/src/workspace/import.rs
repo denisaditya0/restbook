@@ -1002,7 +1002,7 @@ mod tests {
 
         let plan = openapi::reimport(SPEC, &stripped).unwrap();
         assert_eq!(plan.changes.len(), 2);
-        save_plan(&store, &plan).unwrap();
+        save_plan(&store, &plan.apply(&[true, true])).unwrap();
 
         let merged = store.collections().unwrap().remove(0);
         assert_eq!(merged.id, original.id, "the collection kept its identity");

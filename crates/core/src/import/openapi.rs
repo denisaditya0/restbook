@@ -38,7 +38,7 @@ pub struct Reimport {
 }
 
 /// One operation a re-import touched.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Change {
     pub method: Method,
     /// The document's path, which is how the operation was matched.
@@ -46,6 +46,11 @@ pub struct Change {
     /// The request's name after the merge.
     pub name: String,
     pub kind: ChangeKind,
+    /// The id of the request this change writes.
+    pub id: String,
+    /// The request as it was, when the change only filled parts of it: what a
+    /// declined change puts back. `None` for an added operation.
+    pub before: Option<SavedRequest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,29 +172,79 @@ pub fn reimport(text: &str, existing: &Collection) -> crate::Result<Reimport> {
 
         match found.and_then(|position| request_at(&mut result.collection.items, &position)) {
             Some(saved) => {
+                let before = saved.clone();
                 let filled = fill(&mut saved.request, &operation.request);
                 if !filled.is_empty() {
                     result.changes.push(Change {
                         method,
                         path: operation.path,
                         name: saved.name.clone(),
+                        id: saved.id.clone(),
+                        before: Some(before),
                         kind: ChangeKind::Updated(filled),
                     });
                 }
             }
             None => {
+                let saved = SavedRequest {
+                    id: new_id(),
+                    name: operation.name.clone(),
+                    request: operation.request,
+                };
                 result.changes.push(Change {
                     method,
                     path: operation.path.clone(),
-                    name: operation.name.clone(),
+                    name: saved.name.clone(),
+                    id: saved.id.clone(),
+                    before: None,
                     kind: ChangeKind::Added,
                 });
-                add_request(&mut result.collection, operation);
+                add_request(&mut result.collection, &operation.path, saved);
             }
         }
     }
 
     Ok(result)
+}
+
+impl Reimport {
+    /// The collection with only the accepted changes applied.
+    ///
+    /// `accepted` lines up with [`Reimport::changes`], and only an explicit
+    /// `true` accepts one: a missing entry is declined, so a caller that passes
+    /// nothing writes nothing. The merge only adds, so a declined change is
+    /// undone rather than recomputed: an added request is removed, and a filled
+    /// one goes back to what it was.
+    pub fn apply(&self, accepted: &[bool]) -> Collection {
+        let mut declined: BTreeMap<&str, Option<&SavedRequest>> = BTreeMap::new();
+        for (index, change) in self.changes.iter().enumerate() {
+            if accepted.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            declined.insert(change.id.as_str(), change.before.as_ref());
+        }
+        let mut collection = self.collection.clone();
+        undo(&mut collection.items, &declined);
+        collection
+    }
+}
+
+fn undo(items: &mut Vec<CollectionItem>, declined: &BTreeMap<&str, Option<&SavedRequest>>) {
+    items.retain_mut(|item| match item {
+        CollectionItem::Folder(folder) => {
+            undo(&mut folder.items, declined);
+            true
+        }
+        CollectionItem::Request(saved) => match declined.get(saved.id.as_str()) {
+            None => true,
+            // Added by this plan, so declining it means it is not there.
+            Some(None) => false,
+            Some(Some(before)) => {
+                *saved = (*before).clone();
+                true
+            }
+        },
+    });
 }
 
 /// Fill the parts of `stored` the document supplies and the request lacks.
@@ -259,21 +314,16 @@ fn request_at<'a>(
 
 /// Put a new operation in its path's folder, creating the folder at the end of
 /// the collection when this document introduces a path.
-fn add_request(collection: &mut Collection, operation: Generated) {
+fn add_request(collection: &mut Collection, path: &str, saved: SavedRequest) {
     let existing = collection.items.iter_mut().find_map(|item| match item {
-        CollectionItem::Folder(folder) if folder.name == operation.path => Some(folder),
+        CollectionItem::Folder(folder) if folder.name == path => Some(folder),
         _ => None,
     });
-    let saved = SavedRequest {
-        id: new_id(),
-        name: operation.name,
-        request: operation.request,
-    };
     match existing {
         Some(folder) => folder.items.push(CollectionItem::Request(saved)),
         None => collection.items.push(CollectionItem::Folder(Folder {
             id: new_id(),
-            name: operation.path,
+            name: path.to_owned(),
             items: vec![CollectionItem::Request(saved)],
         })),
     }
@@ -625,6 +675,19 @@ mod tests {
         parse(SPEC, "fallback").unwrap().collections.remove(0)
     }
 
+    fn request_count(collection: &Collection) -> usize {
+        fn walk(items: &[CollectionItem]) -> usize {
+            items
+                .iter()
+                .map(|item| match item {
+                    CollectionItem::Request(_) => 1,
+                    CollectionItem::Folder(folder) => walk(&folder.items),
+                })
+                .sum()
+        }
+        walk(&collection.items)
+    }
+
     /// A request by name, through its path folder, for a test that edits it.
     fn request_mut<'a>(
         collection: &'a mut Collection,
@@ -657,6 +720,61 @@ mod tests {
             serde_json::to_value(&again.collection).unwrap(),
             serde_json::to_value(&collection).unwrap(),
         );
+    }
+
+    /// The review dialog's toggles: a declined change is not written.
+    #[test]
+    fn a_declined_fill_leaves_the_request_as_it_was() {
+        let mut collection = imported();
+        request_mut(&mut collection, "/projects/{id}/comments", "List comments")
+            .request
+            .params
+            .clear();
+        let plan = reimport(SPEC, &collection).unwrap();
+        assert_eq!(plan.changes.len(), 1);
+
+        let declined = plan.apply(&[false]);
+        let list = request(
+            folder(&declined, "/projects/{id}/comments"),
+            "List comments",
+        );
+        assert!(list.params.is_empty(), "the declined fill was applied");
+
+        let accepted = plan.apply(&[true]);
+        let list = request(
+            folder(&accepted, "/projects/{id}/comments"),
+            "List comments",
+        );
+        assert_eq!(list.params[0].key, "limit");
+    }
+
+    #[test]
+    fn a_declined_new_operation_is_not_added() {
+        let plan = reimport(SPEC, &Collection::new("c", "C")).unwrap();
+        let keep = plan
+            .changes
+            .iter()
+            .map(|change| change.path == "/health")
+            .collect::<Vec<_>>();
+
+        let kept = plan.apply(&keep);
+        assert_eq!(request_count(&kept), 1);
+        assert_eq!(folder(&kept, "/health").items.len(), 1);
+        assert!(
+            !kept.items.iter().any(
+                |item| matches!(item, CollectionItem::Folder(folder) if folder.name == "/things")
+            ),
+            "a declined operation left its folder behind"
+        );
+    }
+
+    /// A caller that passes no selection writes nothing, which is what makes
+    /// "all unchecked" a safe state even if it reaches the engine.
+    #[test]
+    fn an_empty_selection_applies_nothing() {
+        let plan = reimport(SPEC, &Collection::new("c", "C")).unwrap();
+        let none = plan.apply(&[]);
+        assert_eq!(request_count(&none), 0);
     }
 
     #[test]

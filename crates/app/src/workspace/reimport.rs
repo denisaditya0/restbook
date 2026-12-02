@@ -8,13 +8,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::button::*;
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{v_flex, WindowExt as _};
+use gpui_kit::component::{h_flex, v_flex, Disableable as _, WindowExt as _};
 use gpui_kit::*;
 
 use restbook_core::import::openapi::{self, ChangeKind, Filled, Reimport};
-use restbook_core::Store;
+use restbook_core::{Collection, Store};
 
 use crate::notice::Notice;
 use crate::panels::collections::Destination;
@@ -29,20 +30,34 @@ use super::Workspace;
 pub(super) struct PendingReimport {
     file: String,
     plan: Reimport,
+    /// One entry per change, in `plan.changes` order: what *Update* writes. Every
+    /// change starts ticked, so the dialog asks the user to decline, not to opt
+    /// in to each row.
+    selected: Vec<bool>,
 }
 
 impl PendingReimport {
-    /// The line above the rows.
-    fn summary(&self) -> String {
-        summary_of(&self.plan)
+    fn new(file: String, plan: Reimport) -> Self {
+        let selected = vec![true; plan.changes.len()];
+        Self {
+            file,
+            plan,
+            selected,
+        }
     }
 
-    /// One row per touched operation: the method, the path it answers, and the
-    /// request's own name, so a reviewer knows which request moves.
+    /// The line above the rows, counting what is still ticked.
+    fn summary(&self) -> String {
+        summary_of(&self.plan, &self.selected)
+    }
+
+    /// How many operations the review shows in full; the rest are covered by
+    /// select-all, and the dialog counts them.
     fn rows(&self) -> Vec<String> {
         self.plan
             .changes
             .iter()
+            .take(REPORT_ROW_LIMIT)
             .map(|change| {
                 let what = match &change.kind {
                     ChangeKind::Added => "new".to_owned(),
@@ -57,23 +72,59 @@ impl PendingReimport {
             })
             .collect()
     }
+
+    fn total(&self) -> usize {
+        self.plan.changes.len()
+    }
+
+    fn selected_count(&self) -> usize {
+        self.selected.iter().filter(|selected| **selected).count()
+    }
+
+    fn all_selected(&self) -> bool {
+        self.selected.iter().all(|selected| *selected)
+    }
+
+    fn any_selected(&self) -> bool {
+        self.selected.iter().any(|selected| *selected)
+    }
+
+    fn is_selected(&self, index: usize) -> bool {
+        self.selected.get(index).copied().unwrap_or(false)
+    }
+
+    fn set(&mut self, index: usize, on: bool) {
+        if let Some(selected) = self.selected.get_mut(index) {
+            *selected = on;
+        }
+    }
+
+    fn set_all(&mut self, on: bool) {
+        self.selected.fill(on);
+    }
 }
 
 /// Write the merged collection. The one store write a re-import makes.
-pub(super) fn save_plan(store: &dyn Store, plan: &Reimport) -> Result<(), String> {
+pub(super) fn save_plan(store: &dyn Store, collection: &Collection) -> Result<(), String> {
     store
-        .save_collection(&plan.collection)
+        .save_collection(collection)
         .map_err(|error| error.to_string())
 }
 
-/// What applying `plan` does, in the words the dialog and the notice share.
-fn summary_of(plan: &Reimport) -> String {
-    let added = plan
-        .changes
-        .iter()
-        .filter(|change| change.kind == ChangeKind::Added)
-        .count();
-    let filled = plan.changes.len() - added;
+/// What applying the ticked `accepted` rows does, in the words the dialog and
+/// the notice share.
+fn summary_of(plan: &Reimport, accepted: &[bool]) -> String {
+    let mut added = 0;
+    let mut filled = 0;
+    for (index, change) in plan.changes.iter().enumerate() {
+        if !accepted.get(index).copied().unwrap_or(false) {
+            continue;
+        }
+        match change.kind {
+            ChangeKind::Added => added += 1,
+            ChangeKind::Updated(_) => filled += 1,
+        }
+    }
     let plural = |count: usize| if count == 1 { "" } else { "s" };
     let mut parts = Vec::new();
     if added > 0 {
@@ -90,21 +141,57 @@ fn summary_of(plan: &Reimport) -> String {
 
 /// The change rows, capped the way the import report is, because a document can
 /// name thousands of operations and one line each will not do.
-fn changes_list(rows: &[String], palette: &Palette, metrics: Metrics) -> AnyElement {
+///
+/// Each row owns its tick; select-all is the only way to reach a row past the
+/// cap, which is why the dialog counts the rest.
+fn changes_list(
+    pending: &PendingReimport,
+    rows: &[String],
+    workspace: &Entity<Workspace>,
+    palette: &Palette,
+    metrics: Metrics,
+) -> AnyElement {
     let mut list = v_flex().gap(px(metrics.space_xs));
-    for row in rows.iter().take(REPORT_ROW_LIMIT) {
-        list = list.child(div().text_sm().child(row.clone()));
+    for (index, row) in rows.iter().enumerate() {
+        let selected = pending.is_selected(index);
+        // A declined row reads quieter than an accepted one, so the list shows
+        // the decision without relying on the box alone.
+        let mut text = div().text_sm().flex_1();
+        if !selected {
+            text = text.text_color(palette.muted);
+        }
+        list = list.child(
+            h_flex()
+                .gap(px(metrics.space_xs))
+                .items_center()
+                .child(
+                    Checkbox::new(("reimport-row", index))
+                        .checked(selected)
+                        .on_change({
+                            let workspace = workspace.clone();
+                            move |checked: &bool, _, cx| {
+                                workspace.update(cx, |this, cx| {
+                                    if let Some(pending) = this.reimport_pending.as_mut() {
+                                        pending.set(index, *checked);
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                )
+                .child(text.child(row.clone())),
+        );
     }
-    if rows.len() > REPORT_ROW_LIMIT {
+    if rows.len() < pending.total() {
         list = list.child(
             div()
                 .text_sm()
                 .text_color(palette.muted)
-                .child(format!("and {} more", rows.len() - REPORT_ROW_LIMIT)),
+                .child(format!("and {} more", pending.total() - rows.len())),
         );
     }
     div()
-        .max_h(px(metrics.row_height * 10.))
+        .max_h(px(metrics.row_height * 14.))
         .overflow_y_scrollbar()
         .child(list)
         .into_any_element()
@@ -195,7 +282,7 @@ impl Workspace {
             );
             return;
         }
-        self.reimport_pending = Some(PendingReimport { file, plan });
+        self.reimport_pending = Some(PendingReimport::new(file, plan));
         self.open_reimport_dialog(window, cx);
     }
 
@@ -203,26 +290,26 @@ impl Workspace {
     /// says so. The rows are the change set the engine returned; the store write
     /// happens on the confirm, in [`Self::apply_reimport`].
     pub(crate) fn open_reimport_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pending) = self.reimport_pending.as_ref() else {
+        if self.reimport_pending.is_none() {
             return;
-        };
-        let title = format!("Update {:?}?", pending.plan.collection.name);
-        let summary = pending.summary();
-        let source = format!(
-            "From {:?}. Only missing rows and bodies are added; nothing is overwritten.",
-            pending.file
-        );
-        let rows = pending.rows();
-
+        }
         let workspace = cx.entity();
         let palette = Palette::new(cx);
         let metrics = Metrics::current(cx);
 
-        // The footer button and Enter read the pending plan at the click, not
-        // when the dialog was built.
+        // The footer button and Enter read the ticks at the click. With nothing
+        // ticked there is nothing to write, so the click keeps the dialog up.
         type Confirm = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
         let confirm_workspace = workspace.clone();
         let confirm: Confirm = Rc::new(move |window, cx| {
+            let ticked = confirm_workspace
+                .read(cx)
+                .reimport_pending
+                .as_ref()
+                .is_some_and(|pending| pending.selected_count() > 0);
+            if !ticked {
+                return false;
+            }
             let workspace = confirm_workspace.clone();
             window.defer(cx, move |window, cx| {
                 workspace.update(cx, |workspace, cx| {
@@ -236,7 +323,50 @@ impl Workspace {
         let for_button = confirm.clone();
         let for_ok = confirm.clone();
 
-        window.open_dialog(cx, move |dialog, _window, _cx| {
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            // Rebuilt on every notify, so the ticks are read here rather than
+            // captured when the dialog opened.
+            let this = workspace.read(cx);
+            let Some(pending) = this.reimport_pending.as_ref() else {
+                return dialog;
+            };
+            let title = format!("Update {:?}?", pending.plan.collection.name);
+            let summary = pending.summary();
+            let source = format!(
+                "From {:?}. Only missing rows and bodies are added; nothing is overwritten.",
+                pending.file
+            );
+            let rows = pending.rows();
+            let total = pending.total();
+            let selected = pending.selected_count();
+            let all = pending.all_selected();
+            let any = pending.any_selected();
+
+            let select_all = Checkbox::new("reimport-select-all")
+                .label("Select all")
+                .checked(all)
+                .indeterminate(!all && any)
+                .on_change({
+                    let workspace = workspace.clone();
+                    move |checked: &bool, _, cx| {
+                        workspace.update(cx, |this, cx| {
+                            if let Some(pending) = this.reimport_pending.as_mut() {
+                                pending.set_all(*checked);
+                            }
+                            cx.notify();
+                        });
+                    }
+                });
+            let mut header = h_flex().items_center().justify_between().child(select_all);
+            if selected < total {
+                header = header.child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.muted)
+                        .child(format!("{selected} of {total} selected")),
+                );
+            }
+
             let cancel_workspace = workspace.clone();
             let cancel = Button::new("reimport-cancel")
                 .label("Cancel")
@@ -250,6 +380,7 @@ impl Workspace {
             let update = Button::new("reimport-confirm")
                 .label("Update")
                 .primary()
+                .disabled(selected == 0)
                 .on_click({
                     let confirm = for_button.clone();
                     move |_, window, cx| {
@@ -260,25 +391,16 @@ impl Workspace {
                 });
 
             dialog
-                .title(title.clone())
-                .w_112()
+                .title(title)
+                .w(px(640.))
                 .child(
                     v_flex()
                         .gap(px(metrics.space_sm))
                         .py(px(metrics.space_sm))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(palette.muted)
-                                .child(summary.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.muted)
-                                .child(source.clone()),
-                        )
-                        .child(changes_list(&rows, &palette, metrics)),
+                        .child(header)
+                        .child(div().text_sm().text_color(palette.muted).child(summary))
+                        .child(div().text_xs().text_color(palette.muted).child(source))
+                        .child(changes_list(pending, &rows, &workspace, &palette, metrics)),
                 )
                 .footer(DialogFooter::new().child(cancel).child(update))
                 .on_ok({
@@ -296,13 +418,22 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let PendingReimport { file, plan } = pending;
-        let notice = format!("Updated {:?}: {}", plan.collection.name, summary_of(&plan));
+        let PendingReimport {
+            file,
+            plan,
+            selected,
+        } = pending;
+        let notice = format!(
+            "Updated {:?}: {}",
+            plan.collection.name,
+            summary_of(&plan, &selected)
+        );
+        let collection = plan.apply(&selected);
         self.show_import_busy("Updating", &file, "Saving", None, window, cx);
         let store = self.store.clone();
         cx.spawn_in(window, async move |workspace, cx| {
             let saved = cx
-                .background_spawn(async move { save_plan(store.as_ref(), &plan) })
+                .background_spawn(async move { save_plan(store.as_ref(), &collection) })
                 .await;
             workspace
                 .update_in(cx, |this, window, cx| {
@@ -336,6 +467,8 @@ mod tests {
     // `gpui_kit::*`, and that macro set shadows `#[test]`.
     use restbook_core::Collection;
 
+    use super::openapi;
+
     const SPEC: &str = r#"{
       "openapi": "3.1.0",
       "info": { "title": "Acme" },
@@ -351,6 +484,24 @@ mod tests {
     /// A real window, because `open_dialog` needs the component window state only
     /// `base::Root` installs, and because the review dialog reads the pending plan
     /// off the workspace inside its own update: a second borrow would panic.
+    /// The header reads the ticks, and select-all moves every row: the dialog is
+    /// a set of choices, not a yes/no.
+    #[test]
+    fn the_summary_counts_only_the_ticked_rows() {
+        let plan = openapi::reimport(SPEC, &Collection::new("c", "C")).unwrap();
+        let mut pending = super::PendingReimport::new("acme.json".to_owned(), plan);
+        assert!(pending.all_selected());
+        assert_eq!(pending.selected_count(), pending.total());
+
+        pending.set_all(false);
+        assert!(!pending.any_selected());
+        assert_eq!(pending.summary(), "");
+
+        pending.set(0, true);
+        assert_eq!(pending.selected_count(), 1);
+        assert_eq!(pending.summary(), "1 new operation");
+    }
+
     #[gpui_kit::test]
     fn opening_the_review_dialog_does_not_reenter_the_workspace(cx: &mut gpui_kit::TestAppContext) {
         use gpui_kit::AppContext as _;
@@ -377,10 +528,8 @@ mod tests {
             window.refresh();
             window.draw(cx).clear(cx);
             workspace.update(cx, |workspace, cx| {
-                workspace.reimport_pending = Some(super::PendingReimport {
-                    file: "acme.json".to_owned(),
-                    plan,
-                });
+                workspace.reimport_pending =
+                    Some(super::PendingReimport::new("acme.json".to_owned(), plan));
                 workspace.open_reimport_dialog(window, cx);
             });
         });
