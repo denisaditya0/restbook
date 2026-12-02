@@ -4,6 +4,11 @@
 //! the smallest the document accepts — `{{name}}` for required path parameters,
 //! required query rows, a body with the first media type's required properties.
 //! JSON and YAML are read; only 3.x, and 2.0 (Swagger) is refused by name.
+//!
+//! A body's schema is read the way 3.1 and 3.2 describe one: `$ref`s are
+//! followed (including inside `allOf`), `oneOf`/`anyOf` contributes its first
+//! variant, and `type` may be a list (`["string", "null"]`) because `nullable`
+//! is gone. A schema that refers back to itself stops at `{}`.
 
 use std::collections::BTreeMap;
 
@@ -472,7 +477,7 @@ fn request_of(
         return Err(format!("undeclared path parameter in `{url}`"));
     }
 
-    let body = body_of(operation);
+    let body = body_of(document, operation);
 
     let mut request = RequestDef::new(method, format!("{host}{url}"));
     request.params = params;
@@ -554,7 +559,7 @@ fn scalar(value: &Value) -> String {
 }
 
 /// A body from the first media type that has a schema, preferring JSON.
-fn body_of(operation: &Value) -> Body {
+fn body_of(document: &Value, operation: &Value) -> Body {
     let Some(content) = operation
         .pointer("/requestBody/content")
         .and_then(Value::as_object)
@@ -571,53 +576,185 @@ fn body_of(operation: &Value) -> Body {
             None => return Body::None,
         },
     };
-    let schema = media.get("schema").cloned().unwrap_or(Value::Null);
+    let schema = media.get("schema").unwrap_or(&Value::Null);
 
     if mime == "application/x-www-form-urlencoded" {
         // The fields are named by the schema; their values are for the user.
-        let fields = schema
-            .get("required")
-            .and_then(Value::as_array)
-            .map(|names| {
-                names
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(|name| Kv::new(name, String::new()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let shape = shape(document, schema, &mut Vec::new());
+        let fields = shape
+            .required
+            .iter()
+            .map(|name| Kv::new(name.clone(), String::new()))
+            .collect();
         return Body::Form(fields);
     }
 
     Body::Raw {
         mime: mime.clone(),
-        text: serde_json::to_string_pretty(&skeleton(&schema)).unwrap_or_default(),
+        text: serde_json::to_string_pretty(&skeleton(document, schema)).unwrap_or_default(),
     }
 }
 
-/// The smallest JSON the schema says is valid: every required property, with a
-/// value of its type. Deeper `$ref`s are left as `{}` rather than guessed at.
-fn skeleton(schema: &Value) -> Value {
-    match schema.get("type").and_then(Value::as_str) {
-        Some("object") => {
-            let mut object = Map::new();
-            if let Some(required) = schema.get("required").and_then(Value::as_array) {
-                for name in required.iter().filter_map(Value::as_str) {
-                    let property = schema
-                        .get("properties")
-                        .and_then(|properties| properties.get(name))
-                        .cloned()
-                        .unwrap_or_else(|| json!({}));
-                    object.insert(name.to_owned(), skeleton(&property));
-                }
-            }
-            Value::Object(object)
+/// The required names and property schemas a schema declares, with `$ref`s
+/// followed and composition merged, so a body built from a `oneOf` or an
+/// `allOf` knows the same properties its parts do.
+#[derive(Default)]
+struct Shape<'a> {
+    required: std::collections::BTreeSet<String>,
+    properties: BTreeMap<String, &'a Value>,
+}
+
+fn shape<'a>(root: &'a Value, schema: &'a Value, open: &mut Vec<String>) -> Shape<'a> {
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        if open.iter().any(|seen| seen == reference) {
+            return Shape::default();
         }
+        let Some(target) = local(root, reference) else {
+            return Shape::default();
+        };
+        open.push(reference.to_owned());
+        let resolved = shape(root, target, open);
+        open.pop();
+        return resolved;
+    }
+
+    let mut out = Shape::default();
+    for name in schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        out.required.insert(name.to_owned());
+    }
+    for (name, property) in schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        out.properties.insert(name.clone(), property);
+    }
+    // A variant is one way the value can be written, and the first is the one
+    // `skeleton_of` builds, so its required names are this schema's too.
+    if let Some(first) = schema
+        .get("oneOf")
+        .or_else(|| schema.get("anyOf"))
+        .and_then(Value::as_array)
+        .and_then(|variants| variants.first())
+    {
+        let variant = shape(root, first, open);
+        out.required.extend(variant.required);
+        out.properties.extend(variant.properties);
+    }
+    for part in schema
+        .get("allOf")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let part = shape(root, part, open);
+        out.required.extend(part.required);
+        out.properties.extend(part.properties);
+    }
+    out
+}
+
+/// The smallest JSON the schema says is valid: every required property, with a
+/// value of its type.
+///
+/// `$ref`s are followed, `oneOf`/`anyOf` takes the first variant, and `allOf`
+/// is merged. A schema that refers back to itself stops at `{}` rather than
+/// looping, which is also what an unresolvable reference yields.
+fn skeleton(root: &Value, schema: &Value) -> Value {
+    skeleton_of(root, schema, &mut Vec::new())
+}
+
+fn skeleton_of(root: &Value, schema: &Value, open: &mut Vec<String>) -> Value {
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        if open.iter().any(|seen| seen == reference) {
+            return Value::Object(Map::new());
+        }
+        let Some(target) = local(root, reference) else {
+            return Value::Object(Map::new());
+        };
+        open.push(reference.to_owned());
+        let resolved = skeleton_of(root, target, open);
+        open.pop();
+        return resolved;
+    }
+
+    // A schema that names its own value needs no type to build one.
+    if let Some(value) = literal(schema) {
+        return value;
+    }
+    if let Some(first) = schema
+        .get("oneOf")
+        .or_else(|| schema.get("anyOf"))
+        .and_then(Value::as_array)
+        .and_then(|variants| variants.first())
+    {
+        return skeleton_of(root, first, open);
+    }
+    if schema.get("allOf").is_some() || schema.get("properties").is_some() {
+        return object_skeleton(root, schema, open);
+    }
+
+    match kind(schema) {
+        Some("object") => object_skeleton(root, schema, open),
         Some("array") => json!([]),
         Some("integer") | Some("number") => json!(0),
         Some("boolean") => json!(false),
         _ => json!(""),
     }
+}
+
+fn object_skeleton(root: &Value, schema: &Value, open: &mut Vec<String>) -> Value {
+    let shape = shape(root, schema, open);
+    let empty = json!({});
+    let mut object = Map::new();
+    for name in &shape.required {
+        let property = shape.properties.get(name).copied().unwrap_or(&empty);
+        object.insert(name.clone(), skeleton_of(root, property, open));
+    }
+    Value::Object(object)
+}
+
+/// The first non-null `type`. 3.1 and later describe a nullable value as
+/// `["string", "null"]` rather than with a `nullable` flag.
+fn kind(schema: &Value) -> Option<&str> {
+    match schema.get("type") {
+        Some(Value::String(kind)) => Some(kind.as_str()),
+        Some(Value::Array(kinds)) => kinds
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|kind| *kind != "null"),
+        _ => None,
+    }
+}
+
+/// A schema that names its own value: `const`, the first `enum` entry, or a
+/// `default`. `example` is left alone because it is illustrative and can be
+/// larger than the smallest valid body.
+fn literal(schema: &Value) -> Option<Value> {
+    if let Some(value) = schema.get("const") {
+        return Some(value.clone());
+    }
+    if let Some(first) = schema
+        .get("enum")
+        .and_then(Value::as_array)
+        .and_then(|values| values.first())
+    {
+        return Some(first.clone());
+    }
+    schema.get("default").cloned()
+}
+
+/// The value a local `#/...` reference names. An external reference yields
+/// `None`, the same way [`resolve`] refuses one.
+fn local<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    root.pointer(reference.strip_prefix('#')?)
 }
 
 /// YAML to the same `Value` a JSON document would produce.
@@ -1044,6 +1181,119 @@ mod tests {
             &create.body,
             Body::Raw { mime, text } if mime == "application/json" && text.contains("\"text\"")
         ));
+    }
+
+    /// The JSON body of the document's one `POST /a`, for the schema cases.
+    fn body_of(schemas: Value, schema: Value) -> Value {
+        let document = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Schemas" },
+            "servers": [{ "url": "https://x.test" }],
+            "paths": { "/a": { "post": { "summary": "Create", "requestBody": { "content": {
+                "application/json": { "schema": schema }
+            } } } } },
+            "components": { "schemas": schemas },
+        });
+        let import = parse(&document.to_string(), "spec.json").unwrap();
+        let create = request(folder(&import.collections[0], "/a"), "Create");
+        let Body::Raw { text, .. } = &create.body else {
+            panic!("expected a raw body");
+        };
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// A document usually names its body schema rather than inlining it, which
+    /// used to leave the body empty.
+    #[test]
+    fn a_body_that_is_a_ref_is_built_from_its_schema() {
+        let body = body_of(
+            json!({ "Pet": {
+                "type": "object",
+                "required": ["name"],
+                "properties": { "name": { "type": "string" } }
+            }}),
+            json!({ "$ref": "#/components/schemas/Pet" }),
+        );
+        assert_eq!(body, json!({ "name": "" }));
+    }
+
+    #[test]
+    fn an_all_of_body_keeps_every_parts_required_property() {
+        let body = body_of(
+            json!({
+                "Base": { "type": "object", "required": ["id"],
+                    "properties": { "id": { "type": "integer" } } },
+                "Extra": { "type": "object", "required": ["tag"],
+                    "properties": { "tag": { "type": "string" } } }
+            }),
+            json!({ "allOf": [
+                { "$ref": "#/components/schemas/Base" },
+                { "$ref": "#/components/schemas/Extra" }
+            ]}),
+        );
+        assert_eq!(body, json!({ "id": 0, "tag": "" }));
+    }
+
+    #[test]
+    fn a_one_of_body_takes_the_first_variant() {
+        let body = body_of(
+            Value::Null,
+            json!({ "oneOf": [
+                { "type": "object", "required": ["byId"],
+                    "properties": { "byId": { "type": "string" } } },
+                { "type": "object", "required": ["byName"],
+                    "properties": { "byName": { "type": "string" } } }
+            ]}),
+        );
+        assert_eq!(body, json!({ "byId": "" }));
+    }
+
+    /// 3.1 and later write a nullable value as a type list; the type list is not
+    /// a schema error and the non-null kind is what a body can carry.
+    #[test]
+    fn a_nullable_type_uses_its_first_non_null_kind() {
+        let body = body_of(
+            Value::Null,
+            json!({ "type": "object", "required": ["age"],
+                "properties": { "age": { "type": ["integer", "null"] } } }),
+        );
+        assert_eq!(body, json!({ "age": 0 }));
+    }
+
+    #[test]
+    fn a_const_or_default_fills_its_property() {
+        let body = body_of(
+            Value::Null,
+            json!({ "type": "object", "required": ["kind", "count"],
+                "properties": {
+                    "kind": { "const": "pet" },
+                    "count": { "type": "integer", "default": 3 }
+                } }),
+        );
+        assert_eq!(body, json!({ "kind": "pet", "count": 3 }));
+    }
+
+    /// A tree schema refers to itself; the body must stop instead of looping.
+    #[test]
+    fn a_recursive_schema_stops_at_an_empty_object() {
+        let body = body_of(
+            json!({ "Node": {
+                "type": "object",
+                "required": ["name", "child"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "child": { "$ref": "#/components/schemas/Node" }
+                }
+            }}),
+            json!({ "$ref": "#/components/schemas/Node" }),
+        );
+        assert_eq!(body, json!({ "name": "", "child": {} }));
+    }
+
+    #[test]
+    fn an_unresolvable_body_ref_is_an_empty_object() {
+        let body = body_of(Value::Null, json!({ "$ref": "other.json#/Pet" }));
+        assert_eq!(body, json!({}));
     }
 
     #[test]
