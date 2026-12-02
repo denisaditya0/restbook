@@ -16,6 +16,7 @@ mod layout_policy;
 mod move_dialog;
 mod persistence;
 mod quit;
+mod reimport;
 mod save_dialog;
 mod send;
 pub(crate) mod settings;
@@ -29,6 +30,7 @@ pub(crate) use delete::PendingDelete;
 pub(crate) use export::ExportState;
 use import::PendingImport;
 pub(crate) use persistence::MIN_WINDOW_WIDTH;
+use reimport::PendingReimport;
 pub(crate) use tabs::{Tab, TabAction, TabEntry, TabId, TabState};
 
 use std::collections::HashMap;
@@ -225,6 +227,9 @@ pub(crate) struct Workspace {
     /// background executor, and parked here because the dialog's content
     /// closure is rebuilt on every notify.
     import_pending: Option<PendingImport>,
+    /// A document applied over an existing collection, waiting for the review
+    /// dialog's answer. Kept here for the same reason as `import_pending`.
+    reimport_pending: Option<PendingReimport>,
     /// Whether an import is reading, parsing, or landing. It owns the busy
     /// toast (U65) and is what stops a second pick while one is in flight.
     import_busy: bool,
@@ -495,6 +500,7 @@ impl Workspace {
             pending_save: false,
             pending_import: false,
             import_pending: None,
+            reimport_pending: None,
             import_busy: false,
             pending_export: false,
             pending_chain_picker: false,
