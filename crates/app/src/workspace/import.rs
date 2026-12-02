@@ -6,6 +6,7 @@
 //! new collection per parsed one; an OpenAPI document aimed at a collection that
 //! already exists is handed to `reimport`, which shows the change set first.
 
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -32,7 +33,8 @@ use super::Workspace;
 /// the dialog's content closure is rebuilt on every notify: re-parsing there
 /// would both cost the work again and lose the parse's warnings.
 pub(super) struct PendingImport {
-    file: String,
+    /// What the pick is called in a title or an error: `"a.json"`, or `3 files`.
+    label: String,
     parsed: BulkImport,
     /// The text of an OpenAPI document. A re-import has to read it again to
     /// compare operations, and only a spec describes operations that can be
@@ -86,6 +88,159 @@ fn reimport_target<'a>(
 /// this big is far more likely to be hostile or a mistake than a real export.
 const MAX_IMPORT_BYTES: u64 = 32 * 1024 * 1024;
 
+/// The most files one pick may land. A folder can hold thousands of exports; the
+/// rest are named as skipped rather than freezing the pick.
+const MAX_BATCH_FILES: usize = 200;
+
+/// What one pick held once every file was read and parsed.
+struct Picked {
+    /// What to call the pick: `"a.json"`, or `3 files`.
+    label: String,
+    parsed: BulkImport,
+    /// The text of the pick's one OpenAPI document. A re-import is one document
+    /// against one collection, so a batch never carries one.
+    document: Option<Arc<str>>,
+    /// The first file-level failure, for a pick that read nothing at all.
+    failure: Option<String>,
+}
+
+impl Picked {
+    /// Whether the pick put nothing in the result and has a failure worth
+    /// reporting on its own.
+    fn nothing_to_land(&self) -> bool {
+        self.parsed.collections.is_empty() && self.parsed.environments.is_empty()
+    }
+}
+
+/// Read and parse every path in a pick, off the UI thread.
+///
+/// A file that cannot be read, or that no reader understands, becomes a `Skip`
+/// naming the file: a folder of exports usually holds one or two files this
+/// build does not know, and the rest should still land.
+fn read_and_parse(paths: Vec<PathBuf>) -> Picked {
+    let total = paths.len();
+    let mut picked = Picked {
+        label: pick_label(&paths),
+        parsed: BulkImport::default(),
+        document: None,
+        failure: None,
+    };
+    if total > MAX_BATCH_FILES {
+        picked.parsed.skipped.push(Skip {
+            at: format!("{} files", total - MAX_BATCH_FILES),
+            reason: format!("over the {MAX_BATCH_FILES}-file limit for one pick"),
+        });
+    }
+
+    let mut specs = Vec::new();
+    for path in paths.into_iter().take(MAX_BATCH_FILES) {
+        let file = file_name(&path);
+        let text = match read_import_file(&path) {
+            Ok(text) => text,
+            Err(reason) => {
+                record_failure(&mut picked, &file, reason);
+                continue;
+            }
+        };
+        match parse(&file, &text) {
+            Ok(parsed) => {
+                if parsed.format == ImportFormat::OpenApi {
+                    specs.push(text);
+                }
+                merge(&mut picked.parsed, parsed.import);
+            }
+            Err(reason) => record_failure(&mut picked, &file, reason),
+        }
+    }
+
+    // One spec, and nothing else in the pick: the destination dialog can offer
+    // to apply it to the collection it came from.
+    if total == 1 {
+        picked.document = specs.into_iter().next().map(Arc::from);
+    }
+    picked
+}
+
+fn record_failure(picked: &mut Picked, file: &str, reason: String) {
+    if picked.failure.is_none() {
+        picked.failure = Some(reason.clone());
+    }
+    picked.parsed.skipped.push(Skip {
+        at: file.to_owned(),
+        reason,
+    });
+}
+
+/// `"a.json"` for one file, `3 files` for a batch. The label is used in a title
+/// and in an error, so one file keeps its quotes.
+fn pick_label(paths: &[PathBuf]) -> String {
+    match paths {
+        [one] => format!("{:?}", file_name(one)),
+        paths => format!("{} files", paths.len()),
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("import")
+        .to_owned()
+}
+
+/// Every file directly inside the picked folders, sorted.
+///
+/// One level, not a walk: an export sits in a folder, and a recursive pick over a
+/// checkout would read files the user never meant to import.
+fn folder_files(folders: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for folder in folders {
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            continue;
+        };
+        let mut here: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file() && readable_name(path))
+            .collect();
+        here.sort();
+        files.extend(here);
+    }
+    files
+}
+
+/// Whether a file name is one the importer offers to read. The suffix is the
+/// whole test because a folder pick cannot open every file to guess.
+fn readable_name(path: &Path) -> bool {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    matches!(extension.as_deref(), Some("json" | "yaml" | "yml" | "har"))
+}
+
+/// Read one file, refusing anything over the import limit before it is read.
+fn read_import_file(path: &Path) -> Result<String, String> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > MAX_IMPORT_BYTES => {
+            let size = meta.len() / (1024 * 1024);
+            let limit = MAX_IMPORT_BYTES / (1024 * 1024);
+            Err(format!(
+                "the file is {size} MB, over the {limit} MB import limit"
+            ))
+        }
+        _ => std::fs::read_to_string(path).map_err(|error| error.to_string()),
+    }
+}
+
+/// Add one parsed file to the pick's result.
+fn merge(into: &mut BulkImport, from: BulkImport) {
+    into.collections.extend(from.collections);
+    into.environments.extend(from.environments);
+    into.duplicates.extend(from.duplicates);
+    into.skipped.extend(from.skipped);
+    into.notes.extend(from.notes);
+}
+
 /// The toast an import shows while it works. The type is the key, so the step
 /// from reading to saving replaces one notification instead of stacking two.
 struct ImportNotice;
@@ -93,7 +248,7 @@ struct ImportNotice;
 /// What an import put into the store, in the words the result dialog shows.
 #[derive(Debug)]
 struct Report {
-    file: String,
+    label: String,
     requests: usize,
     collections: Vec<String>,
     environments: Vec<String>,
@@ -199,7 +354,7 @@ fn land(
 
     let collections = match target {
         None => {
-            let existing = store
+            let mut existing = store
                 .collections()
                 .map_err(|error| format!("Could not import {file}: {error}"))?
                 .into_iter()
@@ -207,6 +362,8 @@ fn land(
                 .collect::<Vec<_>>();
             let mut collections = Vec::new();
             for collection in &parsed.collections {
+                // A batch can hold two files that name the same collection; the
+                // second is a duplicate exactly like one already in the store.
                 if existing.contains(&collection.name) {
                     duplicates.push(collection.name.clone());
                     continue;
@@ -217,6 +374,7 @@ fn land(
                         collection.name
                     )
                 })?;
+                existing.push(collection.name.clone());
                 requests += count_requests(&collection.items);
                 collections.push(collection.name.clone());
             }
@@ -282,7 +440,7 @@ fn land(
     }
 
     Ok(Report {
-        file: file.to_owned(),
+        label: file.to_owned(),
         requests,
         collections,
         environments,
@@ -340,10 +498,22 @@ fn cancelled(
 }
 
 impl Workspace {
-    /// Ask for a file, parse it off the UI thread, then let the user choose
-    /// where it lands. Called from render as well as from the action, so a
+    /// Ask for files, parse them off the UI thread, then let the user choose
+    /// where they land. Called from render as well as from the action, so a
     /// dialog always has the window it needs.
     pub(crate) fn import_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_import(false, window, cx);
+    }
+
+    /// Import every supported file directly inside a folder: one pick, one
+    /// destination, one report, exactly like a multi-file pick.
+    pub(crate) fn import_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_import(true, window, cx);
+    }
+
+    /// The shared half of both pickers: choose paths, read and parse them off the
+    /// UI thread, then hand the result to the destination dialog.
+    fn pick_import(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
         // One import at a time: the empty state, the pane's button, and the menu
         // all route here, and two runs would fight over one busy toast.
         if self.import_busy {
@@ -352,34 +522,51 @@ impl Workspace {
         // A previous attempt's parse must not survive into this one.
         self.import_pending = None;
         let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Choose a request file".into()),
+            files: !folders,
+            directories: folders,
+            multiple: true,
+            prompt: Some(if folders {
+                "Choose a folder".into()
+            } else {
+                "Choose request files".into()
+            }),
         });
         cx.spawn_in(window, async move |workspace, cx| {
             let Ok(Ok(Some(paths))) = picked.await else {
                 return;
             };
-            let Some(path) = paths.into_iter().next() else {
+            if paths.is_empty() {
                 return;
+            }
+            // The toast names what was picked; the file count only exists after a
+            // folder is read, which is what the step line is for.
+            let shown_as = if folders || paths.len() > 1 {
+                match (folders, paths.len()) {
+                    (true, _) => paths[0]
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("folder")
+                        .to_owned(),
+                    (false, count) => format!("{count} files"),
+                }
+            } else {
+                paths[0]
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("import")
+                    .to_owned()
             };
-            let file = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("import")
-                .to_owned();
             // A 29 MB document is a second of reading and parsing with nothing on
             // screen, which reads as a hang. The toast goes up before the read so
             // every step below is covered, and closing it cancels: the flag is
-            // checked between the two background steps, which is as far as a
-            // blocking parse can be interrupted.
+            // checked after the blocking read, which is as far as it can be
+            // interrupted.
             let cancel = Arc::new(AtomicBool::new(false));
             let watching = cancel.clone();
             let shown = workspace.update_in(cx, |this, window, cx| {
                 this.show_import_busy(
                     "Importing",
-                    &file,
+                    &shown_as,
                     "Reading and parsing",
                     Some(watching),
                     window,
@@ -389,81 +576,62 @@ impl Workspace {
             if shown.is_err() {
                 return;
             }
-            let read = cx
-                .background_spawn({
-                    let path = path.clone();
-                    async move {
-                        match std::fs::metadata(&path) {
-                            Ok(meta) if meta.len() > MAX_IMPORT_BYTES => {
-                                let size = meta.len() / (1024 * 1024);
-                                let limit = MAX_IMPORT_BYTES / (1024 * 1024);
-                                Err(std::io::Error::new(
-                                    std::io::ErrorKind::InvalidData,
-                                    format!(
-                                        "the file is {size} MB, over the {limit} MB import limit"
-                                    ),
-                                ))
-                            }
-                            _ => std::fs::read_to_string(path),
-                        }
+
+            let paused = cx
+                .background_spawn(async move {
+                    let paths = if folders { folder_files(&paths) } else { paths };
+                    if paths.is_empty() {
+                        return None;
                     }
+                    Some(read_and_parse(paths))
                 })
                 .await;
-            let text = match read {
-                Ok(text) => text,
-                Err(error) => {
-                    let message = format!("Could not read {file}: {error}");
-                    workspace
-                        .update_in(cx, |this, window, cx| {
-                            this.end_import_busy(window, cx);
-                            this.notice(&Notice::Failed(message.into()), cx);
-                        })
-                        .ok();
-                    return;
-                }
+            if cancel.load(Ordering::Relaxed) {
+                workspace
+                    .update_in(cx, |this, window, cx| {
+                        cancelled(this, &shown_as, window, cx)
+                    })
+                    .ok();
+                return;
+            }
+            let Some(picked) = paused else {
+                workspace
+                    .update_in(cx, |this, window, cx| {
+                        this.end_import_busy(window, cx);
+                        this.notice(
+                            &Notice::Failed(
+                                format!("{shown_as:?} holds no files this build can read.").into(),
+                            ),
+                            cx,
+                        );
+                    })
+                    .ok();
+                return;
             };
-            let text: Arc<str> = Arc::from(text);
-            if cancel.load(Ordering::Relaxed) {
-                workspace
-                    .update_in(cx, |this, window, cx| cancelled(this, &file, window, cx))
-                    .ok();
-                return;
-            }
-            let parsed = cx
-                .background_spawn({
-                    let file = file.clone();
-                    let text = text.clone();
-                    async move { parse(&file, &text) }
-                })
-                .await;
-            // A cancellation that arrived during the parse drops the result
-            // rather than opening the destination dialog for it.
-            if cancel.load(Ordering::Relaxed) {
-                workspace
-                    .update_in(cx, |this, window, cx| cancelled(this, &file, window, cx))
-                    .ok();
-                return;
-            }
             workspace
                 .update_in(cx, |this, window, cx| {
                     this.end_import_busy(window, cx);
-                    let Parsed { format, import } = match parsed {
-                        Ok(parsed) => parsed,
-                        Err(message) => {
-                            this.notice(&Notice::Failed(message.into()), cx);
+                    // A pick where nothing parsed reports the first reason rather
+                    // than opening a dialog that only lists failures.
+                    if picked.nothing_to_land() {
+                        if let Some(failure) = picked.failure.clone() {
+                            this.notice(&Notice::Failed(failure.into()), cx);
                             return;
                         }
-                    };
-                    // Only a spec can be applied to a collection a second time,
-                    // so only its text is worth keeping.
-                    let document = (format == ImportFormat::OpenApi).then(|| text.clone());
-                    // An environments-only bundle has no collection to place,
-                    // so the picker would offer a choice that changes nothing.
-                    if import.collections.is_empty() {
+                    }
+                    let Picked {
+                        label,
+                        parsed,
+                        document,
+                        ..
+                    } = picked;
+                    // An environments-only bundle has no collection to place, so
+                    // the picker would offer a choice that changes nothing.
+                    if parsed.collections.is_empty() {
                         this.land_import(
                             PendingImport {
-                                file,
-                                parsed: import,
+                                label,
+                                parsed,
                                 document: None,
                             },
                             None,
@@ -473,8 +641,8 @@ impl Workspace {
                         return;
                     }
                     this.import_pending = Some(PendingImport {
-                        file,
-                        parsed: import,
+                        label,
+                        parsed,
                         document,
                     });
                     this.open_import_dialog(window, cx);
@@ -556,15 +724,15 @@ impl Workspace {
         {
             let document = document.clone();
             let target = target.clone();
-            self.reimport_document(pending.file, document, target, window, cx);
+            self.reimport_document(pending.label, document, target, window, cx);
             return;
         }
-        let PendingImport { file, parsed, .. } = pending;
+        let PendingImport { label, parsed, .. } = pending;
         let requests = parsed.request_count();
         let plural = if requests == 1 { "" } else { "s" };
         self.show_import_busy(
             "Importing",
-            &file,
+            &label,
             format!("Saving {requests} request{plural}"),
             None,
             window,
@@ -574,7 +742,7 @@ impl Workspace {
         cx.spawn_in(window, async move |workspace, cx| {
             let landed = cx
                 .background_spawn(
-                    async move { land(store.as_ref(), &file, parsed, target.as_ref()) },
+                    async move { land(store.as_ref(), &label, parsed, target.as_ref()) },
                 )
                 .await;
             workspace
@@ -593,7 +761,7 @@ impl Workspace {
         let Some(pending) = self.import_pending.as_ref() else {
             return;
         };
-        let title = format!("Import {:?}", pending.file);
+        let title = format!("Import {}", pending.label);
         let requests = pending.parsed.request_count();
         let collections = pending.parsed.collections.len();
 
@@ -697,7 +865,7 @@ impl Workspace {
         };
         if report.is_empty() {
             self.notice(
-                &Notice::Failed(format!("Nothing to import from {:?}.", report.file).into()),
+                &Notice::Failed(format!("Nothing to import from {}.", report.label).into()),
                 cx,
             );
             return;
@@ -721,7 +889,7 @@ impl Workspace {
     fn open_import_report(&self, report: &Report, window: &mut Window, cx: &mut Context<Self>) {
         let metrics = Metrics::current(cx);
         let palette = Palette::new(cx);
-        let title = format!("Import {:?}", report.file);
+        let title = format!("Import {}", report.label);
         let summary = report.summary();
         let collections = report.collections.clone();
         let environments = report.environments.clone();
@@ -808,6 +976,7 @@ mod tests {
     use restbook_core::import::openapi;
     use restbook_core::{Collection, CollectionItem, Store as _};
     use restbook_store::MemoryStore;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     /// Two hosts, both JSON, so neither entry is dropped as an asset.
@@ -846,6 +1015,103 @@ mod tests {
                 CollectionItem::Folder(folder) => requests_in(&folder.items),
             })
             .sum()
+    }
+
+    /// A file of this test's own, inside a directory of its own: the batch
+    /// reader is the one part of this module that touches the disk.
+    fn write_file(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("restbook-import-{label}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// One request, so a batch has a second file to count.
+    const ONE_HAR: &str = r#"{
+      "log": { "entries": [
+        { "request": { "method": "GET", "url": "https://one.test/a", "headers": [] },
+          "response": { "content": { "mimeType": "application/json" } } }
+      ] }
+    }"#;
+
+    #[test]
+    fn a_pick_of_two_files_lands_both() {
+        let dir = temp_dir("batch");
+        let paths = vec![
+            write_file(&dir, "session.har", HAR),
+            write_file(&dir, "one.har", ONE_HAR),
+        ];
+
+        let picked = super::read_and_parse(paths);
+        assert_eq!(picked.label, "2 files");
+        assert_eq!(picked.parsed.request_count(), 3);
+        assert!(picked.document.is_none(), "a batch is not a re-import");
+        assert!(picked.failure.is_none());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_named_and_the_rest_land() {
+        let dir = temp_dir("batch-broken");
+        let paths = vec![
+            write_file(&dir, "session.har", HAR),
+            write_file(&dir, "broken.har", r#"{"log": {}}"#),
+        ];
+
+        let picked = super::read_and_parse(paths);
+        assert_eq!(
+            picked.parsed.request_count(),
+            2,
+            "the good file still lands"
+        );
+        assert_eq!(picked.parsed.skipped.len(), 1);
+        assert_eq!(picked.parsed.skipped[0].at, "broken.har");
+        assert!(picked.failure.is_some(), "the reason is kept for a report");
+    }
+
+    #[test]
+    fn one_spec_is_still_a_reimport_and_two_are_not() {
+        let dir = temp_dir("batch-specs");
+        let one = write_file(&dir, "acme.json", SPEC);
+        assert!(super::read_and_parse(vec![one]).document.is_some());
+
+        let a = write_file(&dir, "a.json", SPEC);
+        let b = write_file(&dir, "b.json", &SPEC.replace("\"Acme\"", "\"Other\""));
+        assert!(super::read_and_parse(vec![a, b]).document.is_none());
+    }
+
+    /// A folder pick offers only the suffixes this build can read, without
+    /// opening every file to find out.
+    #[test]
+    fn a_folder_pick_reads_only_files_the_importer_offers() {
+        let dir = temp_dir("batch-folder");
+        write_file(&dir, "session.har", HAR);
+        write_file(&dir, "notes.txt", "not a request file");
+
+        let files = super::folder_files(&[dir]);
+        assert_eq!(files.len(), 1);
+        assert!(files[0].ends_with("session.har"));
+    }
+
+    /// Two files in one pick can name the same collection; the second is a
+    /// duplicate in the same way a stored name is.
+    #[test]
+    fn a_collection_named_twice_in_one_pick_is_reported_once() {
+        let store = MemoryStore::new();
+        let parsed = restbook_core::import::BulkImport {
+            collections: vec![Collection::new("1", "Same"), Collection::new("2", "Same")],
+            ..Default::default()
+        };
+
+        let report = land(&store, "2 files", parsed, None).unwrap();
+        assert_eq!(report.collections, ["Same"]);
+        assert_eq!(report.duplicates, ["Same"]);
+        assert_eq!(store.collections().unwrap().len(), 1);
     }
 
     #[test]
