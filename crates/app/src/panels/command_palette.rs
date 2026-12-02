@@ -38,6 +38,7 @@ pub(crate) enum Command {
     FindInResponse,
     PasteCurl,
     ImportFile,
+    ImportFolder,
     ExportFile,
     CopyCurl,
     Snapshot,
@@ -237,6 +238,7 @@ pub(crate) fn rows() -> Vec<Row> {
             &ImportFile,
             &["secondary-shift-i"],
         ),
+        Row::plain(Command::ImportFolder, "Import folder…"),
         Row::bound(
             Command::ExportFile,
             "Export…",

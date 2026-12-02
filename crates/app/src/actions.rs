@@ -56,8 +56,10 @@ actions!(
         /// Import a request from a cURL command on the clipboard
         /// (`secondary-shift-v`).
         PasteCurl,
-        /// Import requests from a file (`secondary-shift-i`).
+        /// Import requests from one or more files (`secondary-shift-i`).
         ImportFile,
+        /// Import every supported file directly inside a folder.
+        ImportFolder,
         /// Export a collection or the whole workspace (`secondary-shift-e`).
         ExportFile,
         /// Copy the active request as a cURL command (`secondary-shift-c`).

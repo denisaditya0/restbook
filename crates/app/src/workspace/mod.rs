@@ -52,9 +52,9 @@ use restbook_transport::ReqwestTransport;
 
 use crate::actions::{
     self as actions, CloseTab, CopyCurl, ExportFile, FindInResponse, FocusNextPane,
-    FocusPreviousPane, ImportFile, NewTab, NextTab, OpenSettings, PreviousTab, ReopenClosedTab,
-    ResetZoom, SaveRequestAs, ShowShortcuts, ToggleCommandPalette, ToggleSidebar, ToggleTools,
-    ZoomIn, ZoomOut,
+    FocusPreviousPane, ImportFile, ImportFolder, NewTab, NextTab, OpenSettings, PreviousTab,
+    ReopenClosedTab, ResetZoom, SaveRequestAs, ShowShortcuts, ToggleCommandPalette, ToggleSidebar,
+    ToggleTools, ZoomIn, ZoomOut,
 };
 use crate::document::Document;
 use crate::icons::IconName;
@@ -1076,6 +1076,7 @@ impl Workspace {
                 .update(cx, |panel, cx| panel.paste_curl(window, cx)),
             Command::CopyCurl => self.copy_curl(cx),
             Command::ImportFile => self.import_file(window, cx),
+            Command::ImportFolder => self.import_folder(window, cx),
             Command::ExportFile => self.open_export_dialog(window, cx),
             Command::Snapshot => self.open_snapshot_dialog(window, cx),
             Command::InsertFromResponse => self.open_chain_picker(window, cx),
@@ -1557,6 +1558,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewTab, _, cx| this.new_tab(cx)))
             .on_action(cx.listener(|this, _: &CopyCurl, _, cx| this.copy_curl(cx)))
             .on_action(cx.listener(|this, _: &ImportFile, window, cx| this.import_file(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ImportFolder, window, cx| this.import_folder(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &ExportFile, window, cx| this.open_export_dialog(window, cx)),
             )
