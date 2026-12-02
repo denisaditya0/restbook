@@ -3,7 +3,8 @@
 //! The engine parses and the store persists; this module is the seam and the one
 //! place that decides what a name collision means. Nothing is written until the
 //! whole file has parsed, so a malformed file changes nothing. The default is one
-//! new collection per parsed one.
+//! new collection per parsed one; an OpenAPI document aimed at a collection that
+//! already exists is handed to `reimport`, which shows the change set first.
 
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +34,24 @@ use super::Workspace;
 pub(super) struct PendingImport {
     file: String,
     parsed: BulkImport,
+    /// The text of an OpenAPI document. A re-import has to read it again to
+    /// compare operations, and only a spec describes operations that can be
+    /// matched a second time, so every other format keeps `None`.
+    document: Option<Arc<str>>,
+}
+
+/// The document this import would apply to `target`, when it is a re-import.
+///
+/// Only a spec describes operations that can be matched again, and only a whole
+/// collection is the thing a spec describes; a folder destination keeps the
+/// plain import that appends into it.
+fn reimport_target<'a>(
+    document: Option<&'a Arc<str>>,
+    target: Option<&'a Destination>,
+) -> Option<(&'a Arc<str>, &'a Destination)> {
+    let document = document?;
+    let target = target?;
+    target.folders.is_empty().then_some((document, target))
 }
 
 /// Refuse files past this size. Parsing is synchronous once read, and a file
@@ -99,7 +118,7 @@ impl Report {
 /// A failure names the reader that was tried and whether the file name or the
 /// contents chose it; otherwise a wrong guess reports only what the wrong reader
 /// missed.
-fn parse(file: &str, text: &str) -> Result<BulkImport, String> {
+fn parse(file: &str, text: &str) -> Result<Parsed, String> {
     let (format, source) = match ImportFormat::from_file_name(file) {
         Some(format) => (format, "from the file name"),
         None => (ImportFormat::detect(text), "guessed from its contents"),
@@ -110,7 +129,7 @@ fn parse(file: &str, text: &str) -> Result<BulkImport, String> {
         text.len(),
         format.label()
     );
-    import::parse(
+    let import = import::parse(
         format,
         text,
         Options {
@@ -123,7 +142,16 @@ fn parse(file: &str, text: &str) -> Result<BulkImport, String> {
             "Could not import {file} as {} ({source}): {error}",
             format.label()
         )
-    })
+    })?;
+    Ok(Parsed { format, import })
+}
+
+/// A file read into what it holds, and the reader that read it. The reader is
+/// kept because only a spec can be applied to a collection a second time.
+#[derive(Debug)]
+struct Parsed {
+    format: ImportFormat,
+    import: BulkImport,
 }
 
 /// Save what `parsed` holds, either as new collections or into `target`.
@@ -321,7 +349,14 @@ impl Workspace {
             let cancel = Arc::new(AtomicBool::new(false));
             let watching = cancel.clone();
             let shown = workspace.update_in(cx, |this, window, cx| {
-                this.show_import_busy(&file, "Reading and parsing", Some(watching), window, cx);
+                this.show_import_busy(
+                    "Importing",
+                    &file,
+                    "Reading and parsing",
+                    Some(watching),
+                    window,
+                    cx,
+                );
             });
             if shown.is_err() {
                 return;
@@ -359,6 +394,7 @@ impl Workspace {
                     return;
                 }
             };
+            let text: Arc<str> = Arc::from(text);
             if cancel.load(Ordering::Relaxed) {
                 workspace
                     .update_in(cx, |this, window, cx| cancelled(this, &file, window, cx))
@@ -368,6 +404,7 @@ impl Workspace {
             let parsed = cx
                 .background_spawn({
                     let file = file.clone();
+                    let text = text.clone();
                     async move { parse(&file, &text) }
                 })
                 .await;
@@ -382,20 +419,36 @@ impl Workspace {
             workspace
                 .update_in(cx, |this, window, cx| {
                     this.end_import_busy(window, cx);
-                    let parsed = match parsed {
+                    let Parsed { format, import } = match parsed {
                         Ok(parsed) => parsed,
                         Err(message) => {
                             this.notice(&Notice::Failed(message.into()), cx);
                             return;
                         }
                     };
+                    // Only a spec can be applied to a collection a second time,
+                    // so only its text is worth keeping.
+                    let document = (format == ImportFormat::OpenApi).then(|| text.clone());
                     // An environments-only bundle has no collection to place,
                     // so the picker would offer a choice that changes nothing.
-                    if parsed.collections.is_empty() {
-                        this.land_import(file, parsed, None, window, cx);
+                    if import.collections.is_empty() {
+                        this.land_import(
+                            PendingImport {
+                                file,
+                                parsed: import,
+                                document: None,
+                            },
+                            None,
+                            window,
+                            cx,
+                        );
                         return;
                     }
-                    this.import_pending = Some(PendingImport { file, parsed });
+                    this.import_pending = Some(PendingImport {
+                        file,
+                        parsed: import,
+                        document,
+                    });
                     this.open_import_dialog(window, cx);
                 })
                 .ok();
@@ -408,8 +461,9 @@ impl Workspace {
     /// The step is a line under the file name; closing the toast sets `cancel`
     /// where that is offered. A store write cannot be interrupted, so the saving
     /// phase passes `None` and the toast is only a report there.
-    fn show_import_busy(
+    pub(super) fn show_import_busy(
         &mut self,
+        title: &str,
         file: &str,
         step: impl Into<SharedString> + 'static,
         cancel: Option<Arc<AtomicBool>>,
@@ -417,11 +471,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.import_busy = true;
+        let title = title.to_owned();
         let step = step.into();
         let mut notification = Notification::new()
             .id::<ImportNotice>()
             .autohide(false)
-            .title("Importing")
+            .title(title)
             .message(file.to_owned())
             .content(move |_, _, cx| {
                 h_flex()
@@ -444,7 +499,7 @@ impl Workspace {
 
     /// Clear [`Workspace::import_busy`] and the toast. Every exit path calls it,
     /// so a finished import cannot leave a spinner on screen.
-    fn end_import_busy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn end_import_busy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.import_busy {
             return;
         }
@@ -455,17 +510,32 @@ impl Workspace {
     /// Where a parsed file lands: new collections by default, or the place the
     /// dialog's picker chose. The write runs off the UI thread; the answer comes
     /// back through [`Self::finish_import`].
+    ///
+    /// An OpenAPI document aimed at the root of an existing collection is applied
+    /// to that collection instead of appended to it: a spec describes operations,
+    /// so reading it again updates the requests it made rather than doubling
+    /// them. Anything else, including a folder inside a collection, keeps the
+    /// plain import.
     fn land_import(
         &mut self,
-        file: String,
-        parsed: BulkImport,
+        pending: PendingImport,
         target: Option<Destination>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((document, target)) =
+            reimport_target(pending.document.as_ref(), target.as_ref())
+        {
+            let document = document.clone();
+            let target = target.clone();
+            self.reimport_document(pending.file, document, target, window, cx);
+            return;
+        }
+        let PendingImport { file, parsed, .. } = pending;
         let requests = parsed.request_count();
         let plural = if requests == 1 { "" } else { "s" };
         self.show_import_busy(
+            "Importing",
             &file,
             format!("Saving {requests} request{plural}"),
             None,
@@ -528,7 +598,7 @@ impl Workspace {
                     let Some(pending) = workspace.import_pending.take() else {
                         return;
                     };
-                    workspace.land_import(pending.file, pending.parsed, target, window, cx);
+                    workspace.land_import(pending, target, window, cx);
                 });
             });
             true
@@ -683,7 +753,7 @@ impl Workspace {
 /// How many rows of one section the report dialog draws before it stops and
 /// counts the rest. A clean import has none; a file the reader could not fully
 /// understand can have thousands, and one text line each will not do.
-const REPORT_ROW_LIMIT: usize = 50;
+pub(super) const REPORT_ROW_LIMIT: usize = 50;
 
 fn section(heading: &str, rows: &[String], palette: &Palette, metrics: Metrics) -> AnyElement {
     let mut list = v_flex().gap(px(metrics.space_xs)).child(
@@ -710,10 +780,13 @@ fn section(heading: &str, rows: &[String], palette: &Palette, metrics: Metrics) 
 mod tests {
     // Named imports rather than `super::*`: the parent module glob-imports
     // `gpui_kit::*`, and that macro set shadows `#[test]`.
-    use super::{land, parse, Report};
+    use super::super::reimport::save_plan;
+    use super::{land, parse, reimport_target, Report};
     use crate::panels::collections::Destination;
+    use restbook_core::import::openapi;
     use restbook_core::{Collection, CollectionItem, Store as _};
     use restbook_store::MemoryStore;
+    use std::sync::Arc;
 
     /// Two hosts, both JSON, so neither entry is dropped as an asset.
     const HAR: &str = r#"{
@@ -727,7 +800,7 @@ mod tests {
 
     /// The default path: parse, then land as new collections.
     fn as_new_collections(store: &MemoryStore, file: &str, text: &str) -> Result<Report, String> {
-        land(store, file, parse(file, text)?, None)
+        land(store, file, parse(file, text)?.import, None)
     }
 
     fn destination(store: &MemoryStore, collection: &str) -> Destination {
@@ -864,7 +937,7 @@ mod tests {
         let report = land(
             &store,
             "session.har",
-            parse("session.har", HAR).unwrap(),
+            parse("session.har", HAR).unwrap().import,
             Some(&target),
         )
         .unwrap();
@@ -886,7 +959,7 @@ mod tests {
         let report = land(
             &store,
             "session.har",
-            parse("session.har", HAR).unwrap(),
+            parse("session.har", HAR).unwrap().import,
             Some(&target),
         )
         .unwrap();
@@ -902,6 +975,70 @@ mod tests {
         assert_eq!(requests_in(&api.items), 2);
     }
 
+    const SPEC: &str = r#"{
+      "openapi": "3.1.0",
+      "info": { "title": "Acme" },
+      "servers": [{ "url": "https://api.acme.com/v1" }],
+      "paths": {
+        "/ping": { "get": { "summary": "Ping" } },
+        "/things": { "post": { "summary": "Create", "requestBody": { "content": {
+          "application/json": { "schema": { "type": "object", "required": ["name"],
+            "properties": { "name": { "type": "string" } } } } } } } }
+      }
+    }"#;
+
+    /// Applying a document to an existing collection replaces the whole-document
+    /// append: a spec is the collection, so reading it again updates it.
+    #[test]
+    fn applying_a_reimport_writes_the_merged_collection() {
+        let store = MemoryStore::new();
+        as_new_collections(&store, "acme.json", SPEC).unwrap();
+        let original = store.collections().unwrap().remove(0);
+
+        // The user emptied the collection, as deleting every row would.
+        let mut stripped = original.clone();
+        stripped.items.clear();
+        store.save_collection(&stripped).unwrap();
+
+        let plan = openapi::reimport(SPEC, &stripped).unwrap();
+        assert_eq!(plan.changes.len(), 2);
+        save_plan(&store, &plan).unwrap();
+
+        let merged = store.collections().unwrap().remove(0);
+        assert_eq!(merged.id, original.id, "the collection kept its identity");
+        assert_eq!(requests_in(&merged.items), 2);
+    }
+
+    #[test]
+    fn a_second_reimport_of_the_same_document_plans_nothing() {
+        let store = MemoryStore::new();
+        as_new_collections(&store, "acme.json", SPEC).unwrap();
+        let collection = store.collections().unwrap().remove(0);
+
+        let plan = openapi::reimport(SPEC, &collection).unwrap();
+        assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+    }
+
+    /// A spec aimed at a folder is not a re-import: the folder is where the user
+    /// asked for new requests to land, and a document describes a collection.
+    #[test]
+    fn only_a_spec_into_a_collection_root_is_a_reimport() {
+        let document: Arc<str> = Arc::from(SPEC);
+        let root = Destination {
+            collection: "c".to_owned(),
+            folders: Vec::new(),
+        };
+        let folder = Destination {
+            collection: "c".to_owned(),
+            folders: vec!["f".to_owned()],
+        };
+
+        assert!(reimport_target(Some(&document), Some(&root)).is_some());
+        assert!(reimport_target(Some(&document), Some(&folder)).is_none());
+        assert!(reimport_target(None, Some(&root)).is_none());
+        assert!(reimport_target(Some(&document), None).is_none());
+    }
+
     #[test]
     fn an_unknown_destination_fails_and_leaves_the_store_alone() {
         let store = MemoryStore::new();
@@ -914,7 +1051,7 @@ mod tests {
         let error = land(
             &store,
             "session.har",
-            parse("session.har", HAR).unwrap(),
+            parse("session.har", HAR).unwrap().import,
             Some(&target),
         )
         .unwrap_err();
