@@ -260,8 +260,9 @@ fn request_bru(
     request.name = name.to_owned();
     request.headers = rows_of(blocks, "headers");
     request.params = rows_of(blocks, "params");
-    request.body = body_of_bru(blocks, method_block);
-    let (auth, note) = auth_from(blocks, field(method_block, "auth"));
+    let (body, body_note) = body_of_bru(blocks, method_block);
+    request.body = body;
+    let (auth, auth_note) = auth_from(blocks, field(method_block, "auth"));
     request.auth = auth;
 
     if let Some(settings) = blocks
@@ -283,7 +284,7 @@ fn request_bru(
         })],
         ..Collection::new(new_id(), name)
     });
-    if let Some(reason) = note {
+    for reason in [body_note, auth_note].into_iter().flatten() {
         result.notes.push(Skip {
             at: name.to_owned(),
             reason,
@@ -302,7 +303,9 @@ fn rows_of(blocks: &[Section], name: &str) -> Vec<Kv> {
         .unwrap_or_default()
 }
 
-fn body_of_bru(blocks: &[Section], method: &Section) -> Body {
+/// The body and, when the kind is one this build cannot send, what the report
+/// should say it lost. The request still lands without its body.
+fn body_of_bru(blocks: &[Section], method: &Section) -> (Body, Option<String>) {
     let block = blocks
         .iter()
         .find(|section| section.name.starts_with("body:") && !section.disabled);
@@ -311,7 +314,7 @@ fn body_of_bru(blocks: &[Section], method: &Section) -> Body {
         .or_else(|| field(method, "body").map(|kind| kind.to_ascii_lowercase()))
         .unwrap_or_default();
     let text = block.map(block_text).unwrap_or_default();
-    match kind.as_str() {
+    let body = match kind.as_str() {
         "json" => Body::Raw {
             mime: "application/json".to_owned(),
             text,
@@ -344,10 +347,15 @@ fn body_of_bru(blocks: &[Section], method: &Section) -> Body {
                 .collect(),
         ),
         "file" | "binary" if !text.is_empty() => Body::Binary { path: text },
-        // A body this build cannot send would be dropped silently, so the
-        // request lands without it and the report says which kind it lost.
-        _ => Body::None,
-    }
+        "" | "none" => Body::None,
+        other => {
+            return (
+                Body::None,
+                Some(format!("the `{other}` body was not imported")),
+            )
+        }
+    };
+    (body, None)
 }
 
 /// The credentials a `.bru` file carries. An `auth:<mode>` block holds the
@@ -1280,6 +1288,25 @@ body:json {
             }
             other => panic!("expected a raw body, got {other:?}"),
         }
+    }
+
+    /// A body kind this build cannot send lands the request without the body,
+    /// and the report names the kind rather than the body vanishing quietly.
+    #[test]
+    fn an_unsupported_bru_body_kind_is_named() {
+        let text = "meta {\n  name: Query\n}\npost {\n  url: https://x.test/q\n  body: sparql\n}\nbody:sparql {\n  { ?s ?p ?o }\n}\n";
+        let import = parse(text, "query.bru").unwrap();
+        assert!(
+            matches!(only_request(&import).request.body, Body::None),
+            "the body cannot be sent, so it does not land as one"
+        );
+        assert_eq!(import.notes.len(), 1);
+        assert_eq!(import.notes[0].at, "Query");
+        assert!(
+            import.notes[0].reason.contains("sparql"),
+            "{:?}",
+            import.notes
+        );
     }
 
     #[test]
