@@ -426,7 +426,13 @@ Add the file to `import/`, return a `BulkImport`, and declare the module in
 `ImportFormat::from_file_name` may only answer where the suffix is unambiguous.
 `.yml` is not: OpenAPI and a Bruno request are both YAML, so the name returns
 `None` and `detect` reads the envelope (`openapi:`/`swagger:`/`paths:` versus
-`info:` + `http:`). A new YAML format belongs in that shape test too.
+`info:` + `http:` versus `opencollection:`). A new YAML format belongs in that
+shape test too. `.bru` and `bruno.json` are unambiguous, and so is the block
+header a `.bru` file opens with when there is no name to answer it.
+
+A directory can be a format too, and `core` still never reads one:
+`bruno::parse_collection` takes `[(path, text)]`, so the caller that walks the
+tree stays in the shell and hands over paths relative to the root.
 
 ```rust
 let import = import::parse(ImportFormat::Har, &text, Options::default())?;

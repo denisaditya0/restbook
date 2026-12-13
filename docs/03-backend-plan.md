@@ -78,7 +78,7 @@ not do; the app's full directory tree is in
 | `Store` trait | `core` | `crates/core/src/` | `store.rs` | `Store`, `HistoryEntry`, `HistoryHit`, `Origin`, `Draft` |
 | Store implementations | `store` | `crates/store/src/` | `lib.rs`, `jsonl.rs`, `folder/`, `sqlcipher/` | memory, plaintext JSONL, folder workspace, encrypted database |
 | Headless harness | `devcli` | `crates/devcli/src/` | `main.rs` | `send` / `history` / `import` / `export` over the pipeline |
-| Import adapters | `core` | `crates/core/src/import/` | `curl.rs`, `har.rs`, `postman.rs`, `openapi.rs` | a foreign format → `RequestDef` |
+| Import adapters | `core` | `crates/core/src/import/` | `bruno.rs`, `curl.rs`, `har.rs`, `insomnia.rs`, `openapi.rs`, `postman.rs` | a foreign format → `RequestDef` |
 | Errors | `core` | `crates/core/src/` | `error.rs` | typed failures the UI renders verbatim |
 | Fake transport | `core` | `crates/core/src/` | `testing.rs` | an offline `FakeTransport` for engine tests |
 | Send orchestration | `app` | `crates/app/src/workspace/` | `send.rs` | the only glue: prepare → transport → history → `Document` notify |

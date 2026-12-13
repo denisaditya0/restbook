@@ -9,11 +9,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Collection, Environment};
+use crate::model::{Collection, Environment, Kv};
 
 pub mod bruno;
 pub mod curl;
 pub mod har;
+pub mod insomnia;
 pub mod openapi;
 pub mod postman;
 
@@ -40,6 +41,8 @@ pub fn parse(format: ImportFormat, text: &str, options: Options<'_>) -> crate::R
         ),
         ImportFormat::OpenApi => openapi::parse(text, options.fallback_name),
         ImportFormat::Bruno => bruno::parse(text, options.fallback_name),
+        ImportFormat::Insomnia => insomnia::parse(text, options.fallback_name),
+        ImportFormat::PostmanEnvironment => postman::parse_environment(text, options.fallback_name),
         ImportFormat::Bundle => {
             let bundle = Bundle::from_json(text)?;
             Ok(BulkImport {
@@ -72,6 +75,77 @@ fn url_host(url: &str) -> Option<String> {
     let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     let host = rest.split(['/', '?', '#']).next()?;
     (!host.is_empty()).then(|| host.to_owned())
+}
+
+/// Parse `text` as YAML into the JSON value every importer reads. `who` names
+/// the format so a YAML error says which reader failed.
+pub(crate) fn yaml_to_json(text: &str, who: &str) -> crate::Result<serde_json::Value> {
+    let value: yaml_serde::Value = yaml_serde::from_str(text)
+        .map_err(|error| crate::Error::Other(format!("{who}: {error}")))?;
+    serde_json::to_value(&value).map_err(|error| crate::Error::Other(format!("{who}: {error}")))
+}
+
+/// Move a URL's query into `params` and return the URL without it.
+///
+/// The rows are the editable copy, so a pair a row already names is left to the
+/// row — a disabled row stays disabled instead of coming back through the URL.
+/// String-based on purpose: an exported URL usually carries `{{templates}}`,
+/// which [`url::Url::parse`] rejects, and folding must not depend on whether a
+/// URL happens to be resolvable yet. The fragment is kept; it never reaches the
+/// server but it is part of the address the user wrote.
+pub(crate) fn fold_url_query(url: &str, params: &mut Vec<Kv>) -> String {
+    let (before_fragment, fragment) = match url.split_once('#') {
+        Some((before, fragment)) => (before, Some(fragment)),
+        None => (url, None),
+    };
+    let Some((base, query)) = before_fragment.split_once('?') else {
+        return url.to_owned();
+    };
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if !params.iter().any(|row| row.key == key) {
+            params.push(Kv::new(key, value));
+        }
+    }
+    let mut out = base.to_owned();
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
+}
+
+/// Put each `{name, value}` path parameter into the `:name` placeholder it
+/// names, and return the URL.
+///
+/// Substituting at import is what makes an exported URL sendable: the engine has
+/// no path-parameter concept, so a placeholder left in place would reach the
+/// server literally. Only a whole segment is replaced (`:id` never eats the
+/// leading part of `:identity`), and a placeholder with no matching row stays
+/// visible rather than silently disappearing.
+pub(crate) fn substitute_path_params(url: &str, rows: &[(String, String)]) -> String {
+    let mut out = url.to_owned();
+    for (name, value) in rows {
+        if name.is_empty() {
+            continue;
+        }
+        let needle = format!(":{name}");
+        let mut search = 0;
+        while let Some(at) = out[search..].find(&needle) {
+            let start = search + at;
+            let end = start + needle.len();
+            let boundary = out[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+            if boundary {
+                out.replace_range(start..end, value);
+                search = start + value.len();
+            } else {
+                search = end;
+            }
+        }
+    }
+    out
 }
 
 /// A format that can be written as well as read.
@@ -249,8 +323,16 @@ pub enum ImportFormat {
     Har,
     /// An OpenAPI 3 document.
     OpenApi,
-    /// A Bruno request file: the YAML shape newer Bruno writes per request.
+    /// A Bruno file: the YAML shape newer Bruno writes per request, the `.bru`
+    /// text shape older Bruno writes, a bundled `opencollection` collection, or
+    /// a collection directory behind its `bruno.json`/`opencollection.yml`
+    /// marker.
     Bruno,
+    /// An Insomnia export: the v4 flat `resources` document or the v5
+    /// `collection.insomnia.rest/5.0` tree.
+    Insomnia,
+    /// A Postman environment export (`_postman_variable_scope`, `values`).
+    PostmanEnvironment,
     /// This app's own bundle: every collection and environment.
     Bundle,
 }
@@ -263,6 +345,11 @@ impl ImportFormat {
             return Some(Self::Har);
         }
         if name.ends_with(".bru") {
+            return Some(Self::Bruno);
+        }
+        if name == "bruno.json" {
+            // A collection's own configuration file: the name alone decides it,
+            // and the reader says it holds no requests.
             return Some(Self::Bruno);
         }
         if name.ends_with(".yaml") || name.ends_with(".yml") {
@@ -285,7 +372,9 @@ impl ImportFormat {
             Self::Postman => "a Postman collection",
             Self::Har => "a HAR log",
             Self::OpenApi => "an OpenAPI document",
-            Self::Bruno => "a Bruno request",
+            Self::Bruno => "a Bruno file",
+            Self::Insomnia => "an Insomnia export",
+            Self::PostmanEnvironment => "a Postman environment",
             Self::Bundle => "a restbook bundle",
         }
     }
@@ -301,11 +390,24 @@ impl ImportFormat {
         if !trimmed.starts_with('{') {
             let lower = text.to_ascii_lowercase();
             let has = |key: &str| lower.starts_with(key) || lower.contains(&format!("\n{key}"));
+            // Insomnia v5 identifies itself in its first line; v4 YAML carries
+            // `__export_format: 4`. Both are checked before the OpenAPI keys
+            // because an export can embed a spec of its own.
+            if lower.contains(".insomnia.rest/") || has("__export_format:") {
+                return Self::Insomnia;
+            }
             if has("openapi:") || has("swagger:") || has("paths:") {
                 return Self::OpenApi;
             }
+            if has("opencollection:") {
+                return Self::Bruno;
+            }
             // A Bruno request file is `info` + `http`; an OpenAPI document has
-            // `info` + `paths` and was claimed above.
+            // `info` + `paths` and was claimed above. A `.bru` text file opens
+            // with a block header at column 0.
+            if bruno::looks_like_bru(text) {
+                return Self::Bruno;
+            }
             if has("http:") && has("info:") {
                 return Self::Bruno;
             }
@@ -316,6 +418,12 @@ impl ImportFormat {
         }
         // Truncated or otherwise unparsable JSON still gets the substring
         // guess, so a half-written HAR is reported as a HAR and not as curl.
+        if text.contains("__export_format") || text.contains(".insomnia.rest/") {
+            return Self::Insomnia;
+        }
+        if text.contains("_postman_variable_scope") {
+            return Self::PostmanEnvironment;
+        }
         if text.contains("\"log\"") && text.contains("\"entries\"") {
             return Self::Har;
         }
@@ -349,6 +457,17 @@ impl ImportFormat {
         if keys.info && keys.item {
             return Some(Self::Postman);
         }
+        // v4 names itself `_type: "export"` with a flat `resources` array;
+        // v5 puts `type` beside its `collection` tree.
+        if keys.export_type && keys.resources {
+            return Some(Self::Insomnia);
+        }
+        if keys.r#type && keys.collection {
+            return Some(Self::Insomnia);
+        }
+        if keys.postman_scope || (keys.values && keys.name) {
+            return Some(Self::PostmanEnvironment);
+        }
         if keys.openapi || keys.swagger {
             return Some(Self::OpenApi);
         }
@@ -369,6 +488,16 @@ struct RootKeys {
     swagger: bool,
     collections: bool,
     version: bool,
+    /// `_type` in an Insomnia v4 export.
+    export_type: bool,
+    resources: bool,
+    /// `type` in an Insomnia v5 document (JSON spelling).
+    r#type: bool,
+    collection: bool,
+    /// `_postman_variable_scope` in a Postman environment export.
+    postman_scope: bool,
+    values: bool,
+    name: bool,
 }
 
 impl<'de> Deserialize<'de> for RootKeys {
@@ -404,6 +533,13 @@ impl<'de> serde::de::Visitor<'de> for RootKeysVisitor {
                 "swagger" => keys.swagger = true,
                 "collections" => keys.collections = true,
                 "version" => keys.version = true,
+                "_type" => keys.export_type = true,
+                "resources" => keys.resources = true,
+                "type" => keys.r#type = true,
+                "collection" => keys.collection = true,
+                "_postman_variable_scope" => keys.postman_scope = true,
+                "values" => keys.values = true,
+                "name" => keys.name = true,
                 _ => {}
             }
             map.next_value::<serde::de::IgnoredAny>()?;
@@ -826,9 +962,48 @@ mod tests {
             ImportFormat::from_file_name("request.bru"),
             Some(ImportFormat::Bruno)
         );
+        // A collection's configuration file carries no request, but the name
+        // still decides which reader should say so.
+        assert_eq!(
+            ImportFormat::from_file_name("bruno.json"),
+            Some(ImportFormat::Bruno)
+        );
         // YAML is OpenAPI or a Bruno request, so the name does not decide.
         assert_eq!(ImportFormat::from_file_name("api.yaml"), None);
         // JSON could be any of the three, so the name does not decide.
         assert_eq!(ImportFormat::from_file_name("things.json"), None);
+    }
+
+    /// The formats added for `0.3.4` have to be told apart by shape alone: a
+    /// paste and a folder pick have no file name to fall back on.
+    #[test]
+    fn the_newer_importers_are_detected_by_shape() {
+        assert_eq!(
+            ImportFormat::detect("meta {\n  name: Ping\n}\nget {\n  url: https://x.test\n}\n"),
+            ImportFormat::Bruno
+        );
+        assert_eq!(
+            ImportFormat::detect("opencollection: 1.0.0\ninfo:\n  name: Demo\n"),
+            ImportFormat::Bruno
+        );
+        assert_eq!(
+            ImportFormat::detect(
+                "type: collection.insomnia.rest/5.0\nname: Dummy\ncollection: []\n"
+            ),
+            ImportFormat::Insomnia
+        );
+        assert_eq!(
+            ImportFormat::detect(r#"{"_type": "export", "resources": []}"#),
+            ImportFormat::Insomnia
+        );
+        assert_eq!(
+            ImportFormat::detect(r#"{"_postman_variable_scope": "environment", "values": []}"#),
+            ImportFormat::PostmanEnvironment
+        );
+        // Half a JSON file still reaches the right reader by substring.
+        assert_eq!(
+            ImportFormat::detect(r#"{"_postman_variable_scope": "environment", "valu"#),
+            ImportFormat::PostmanEnvironment
+        );
     }
 }
