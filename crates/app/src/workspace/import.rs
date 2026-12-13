@@ -252,7 +252,15 @@ fn walk_bruno(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
     };
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
-        if path.is_dir() {
+        // `is_dir` follows a link, so a link back to an ancestor would walk
+        // forever and a link out of the pick would read a tree nobody chose.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if name.starts_with('.') || name == "node_modules" {
@@ -1317,6 +1325,24 @@ mod tests {
         };
         assert_eq!(folder.name, "Users");
         assert_eq!(folder.items.len(), 1);
+    }
+
+    /// A link is not walked: one pointing at an ancestor would recurse until the
+    /// stack ran out, and one pointing elsewhere reads a tree nobody picked.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_inside_a_bruno_collection_is_not_followed() {
+        let dir = temp_dir("bruno-link");
+        write_file(
+            &dir,
+            "bruno.json",
+            r#"{"version":"1","name":"Demo","type":"collection"}"#,
+        );
+        write_file(&dir, "ping.bru", BRU);
+        std::os::unix::fs::symlink(&dir, dir.join("loop")).unwrap();
+
+        let files = super::bruno_collection_files(&dir).expect("a marked collection");
+        assert_eq!(files.len(), 2, "the marker and one request, once");
     }
 
     /// Picking the directory *above* a collection lands nothing, so the report
