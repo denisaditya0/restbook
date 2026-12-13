@@ -66,12 +66,14 @@ enum Command {
         limit: u32,
     },
 
-    /// Parse a file as a curl command, Postman, HAR, or OpenAPI document.
+    /// Parse a file as a curl command, Postman, HAR, OpenAPI, Bruno, Insomnia,
+    /// or a Postman environment.
     Import {
         /// The file to read. `-` reads standard input.
         file: PathBuf,
 
-        /// Override format detection: curl, postman, har, openapi, or bundle.
+        /// Override format detection: curl, postman, postman-environment, har,
+        /// openapi, bruno, insomnia, or bundle.
         #[arg(long)]
         format: Option<String>,
 
@@ -93,7 +95,8 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         workspace: PathBuf,
 
-        /// Override format detection: curl, postman, har, openapi, or bundle.
+        /// Override format detection: curl, postman, postman-environment, har,
+        /// openapi, bruno, insomnia, or bundle.
         #[arg(long)]
         format: Option<String>,
     },
@@ -279,6 +282,8 @@ fn read_import(file: &std::path::Path, format: Option<&str>) -> Result<Parsed> {
             "har" => ImportFormat::Har,
             "openapi" => ImportFormat::OpenApi,
             "bruno" => ImportFormat::Bruno,
+            "insomnia" => ImportFormat::Insomnia,
+            "postman-environment" | "postman_environment" => ImportFormat::PostmanEnvironment,
             "bundle" => ImportFormat::Bundle,
             other => return Err(Error::Other(format!("unknown format `{other}`"))),
         },
@@ -303,11 +308,17 @@ fn export_workspace(workspace: &std::path::Path, import: Parsed) -> Result<()> {
     for collection in &import.result.collections {
         store.save_collection(collection)?;
     }
+    for environment in &import.result.environments {
+        store.save_environment(environment)?;
+    }
 
     println!("{:?}: {}", import.format, import.result.summary());
     println!("workspace {}", store.root().display());
     for collection in &import.result.collections {
         println!("  wrote {}", collection.name);
+    }
+    for environment in &import.result.environments {
+        println!("  wrote environment {}", environment.name);
     }
     for skip in &import.result.skipped {
         println!("  skipped {}: {}", skip.at, skip.reason);

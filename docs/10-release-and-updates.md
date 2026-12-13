@@ -376,7 +376,9 @@ Most of this is code that either exists or fails, so the list stays short:
 
 - **Dependencies.** `cargo audit` is clean in both workspaces, and the `audit`
   job in `ci.yml` runs it on every push so a newly disclosed advisory fails the
-  build before a tag is cut.
+  build before a tag is cut. It fails on vulnerabilities only, so an
+  `unmaintained` warning (today `chrono`, `B35`) stays visible in the job log
+  without turning the build red.
 - **Redirects.** No `Authorization`, `Cookie`, or `Proxy-Authorization` crosses a
   host change, and an `https → http` downgrade is refused unless the request is
   `insecure` (`B27`, a rider on `0.1.6`).

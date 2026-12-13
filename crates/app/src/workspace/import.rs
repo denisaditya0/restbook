@@ -171,6 +171,180 @@ fn record_failure(picked: &mut Picked, file: &str, reason: String) {
     });
 }
 
+/// One folder pick. A Bruno collection is walked and read as one collection,
+/// because its requests sit in sub-folders; every other folder keeps the flat
+/// one-level batch. `None` means nothing here was worth reading.
+fn read_folder_pick(folders: Vec<PathBuf>) -> Option<Picked> {
+    if let [root] = folders.as_slice() {
+        if let Some(files) = bruno_collection_files(root) {
+            return Some(read_bruno_collection(root, files));
+        }
+    }
+    let files = folder_files(&folders);
+    if !files.is_empty() {
+        return Some(read_and_parse(files));
+    }
+    // The collection's own directory was picked from above it, which is a
+    // different fix than "no files here".
+    nested_bruno_collection(&folders).map(|found| {
+        let reason = format!("{found} is a Bruno collection; pick that directory itself");
+        Picked {
+            label: pick_label(&folders),
+            parsed: BulkImport {
+                skipped: vec![Skip {
+                    at: found,
+                    reason: reason.clone(),
+                }],
+                ..BulkImport::default()
+            },
+            document: None,
+            failure: Some(reason),
+        }
+    })
+}
+
+/// The name of a sub-directory that is itself a Bruno collection, when the
+/// pick landed no file of its own.
+fn nested_bruno_collection(folders: &[PathBuf]) -> Option<String> {
+    folders.iter().find_map(|folder| {
+        let entries = std::fs::read_dir(folder).ok()?;
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || name == "node_modules" {
+                continue;
+            }
+            if ["bruno.json", "opencollection.yml", "opencollection.yaml"]
+                .iter()
+                .any(|marker| path.join(marker).is_file())
+            {
+                return Some(name.into_owned());
+            }
+        }
+        None
+    })
+}
+
+/// The files of a Bruno collection under `root`, when `root` is one: the
+/// marker sits here, and the tree below is walked because a Bruno collection
+/// puts its requests in sub-folders. Only the suffixes Bruno writes are read,
+/// so a checkout's own `package.json` is never opened.
+fn bruno_collection_files(root: &Path) -> Option<Vec<PathBuf>> {
+    let marked = ["bruno.json", "opencollection.yml", "opencollection.yaml"]
+        .iter()
+        .any(|name| root.join(name).is_file());
+    if !marked {
+        return None;
+    }
+    let mut files = Vec::new();
+    walk_bruno(root, root, &mut files);
+    files.sort();
+    Some(files)
+}
+
+fn walk_bruno(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        // `is_dir` follows a link, so a link back to an ancestor would walk
+        // forever and a link out of the pick would read a tree nobody chose.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || name == "node_modules" {
+                continue;
+            }
+            walk_bruno(root, &path, out);
+        } else if bruno_file(root, &path) {
+            out.push(path);
+        }
+    }
+}
+
+/// A `.bru` file, a Bruno YAML file, or the collection's own `bruno.json` —
+/// and only the root one of those, since it is the marker rather than a file
+/// that merely happens to be called that.
+fn bruno_file(root: &Path, path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if name == "bruno.json" {
+        return path.parent() == Some(root);
+    }
+    name.ends_with(".bru") || name.ends_with(".yml") || name.ends_with(".yaml")
+}
+
+/// A Bruno collection read as one: every file's path relative to the root goes
+/// to the engine, which is the half that knows how the tree fits together.
+fn read_bruno_collection(root: &Path, files: Vec<PathBuf>) -> Picked {
+    let label = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("folder")
+        .to_owned();
+    let mut picked = Picked {
+        label: label.clone(),
+        parsed: BulkImport::default(),
+        document: None,
+        failure: None,
+    };
+    let total = files.len();
+    if total > MAX_BATCH_FILES {
+        picked.parsed.skipped.push(Skip {
+            at: format!("{} files", total - MAX_BATCH_FILES),
+            reason: format!("over the {MAX_BATCH_FILES}-file limit for one pick"),
+        });
+    }
+
+    let mut entries = Vec::new();
+    for path in files.into_iter().take(MAX_BATCH_FILES) {
+        let file = file_name(&path);
+        match read_import_file(&path) {
+            Ok(text) => {
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                entries.push((relative, text));
+            }
+            Err(reason) => record_failure(&mut picked, &file, reason),
+        }
+    }
+    match restbook_core::import::bruno::parse_collection(&entries, &label) {
+        Ok(mut import) => {
+            // A file that could not be read is still worth naming in the
+            // report, ahead of what the engine left out.
+            let mut skipped = std::mem::take(&mut picked.parsed.skipped);
+            skipped.append(&mut import.skipped);
+            import.skipped = skipped;
+            picked.parsed = import;
+        }
+        Err(reason) => {
+            let reason = reason.to_string();
+            if picked.failure.is_none() {
+                picked.failure = Some(reason.clone());
+            }
+            picked.parsed.skipped.push(Skip { at: label, reason });
+        }
+    }
+    picked
+}
+
 /// `"a.json"` for one file, `3 files` for a batch. The label is used in a title
 /// and in an error, so one file keeps its quotes.
 fn pick_label(paths: &[PathBuf]) -> String {
@@ -215,7 +389,10 @@ fn readable_name(path: &Path) -> bool {
         .extension()
         .and_then(|extension| extension.to_str())
         .map(str::to_ascii_lowercase);
-    matches!(extension.as_deref(), Some("json" | "yaml" | "yml" | "har"))
+    matches!(
+        extension.as_deref(),
+        Some("json" | "yaml" | "yml" | "har" | "bru")
+    )
 }
 
 /// Read one file, refusing anything over the import limit before it is read.
@@ -579,9 +756,11 @@ impl Workspace {
 
             let paused = cx
                 .background_spawn(async move {
-                    let paths = if folders { folder_files(&paths) } else { paths };
                     if paths.is_empty() {
                         return None;
+                    }
+                    if folders {
+                        return read_folder_pick(paths);
                     }
                     Some(read_and_parse(paths))
                 })
@@ -1040,6 +1219,11 @@ mod tests {
       ] }
     }"#;
 
+    /// The `.bru` text shape: a `name {` block at column 0, rows inside.
+    const BRU: &str = "meta {\n  name: Ping\n}\nget {\n  url: https://x.test/ping\n}\n";
+
+    const FOLDER_BRU: &str = "meta {\n  name: Users\n}\n";
+
     #[test]
     fn a_pick_of_two_files_lands_both() {
         let dir = temp_dir("batch");
@@ -1091,11 +1275,101 @@ mod tests {
     fn a_folder_pick_reads_only_files_the_importer_offers() {
         let dir = temp_dir("batch-folder");
         write_file(&dir, "session.har", HAR);
+        write_file(&dir, "ping.bru", BRU);
         write_file(&dir, "notes.txt", "not a request file");
 
         let files = super::folder_files(&[dir]);
-        assert_eq!(files.len(), 1);
-        assert!(files[0].ends_with("session.har"));
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().any(|path| path.ends_with("session.har")));
+        assert!(files.iter().any(|path| path.ends_with("ping.bru")));
+    }
+
+    /// Without a marker the pick stays one level deep, so a checkout's own
+    /// files in a sub-folder are never read by accident.
+    #[test]
+    fn a_folder_without_a_bruno_marker_is_not_walked() {
+        let dir = temp_dir("flat");
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        write_file(&dir, "session.har", HAR);
+        write_file(&dir.join("nested"), "one.har", ONE_HAR);
+
+        assert!(super::bruno_collection_files(&dir).is_none());
+        assert_eq!(super::folder_files(&[dir]).len(), 1);
+    }
+
+    /// A Bruno collection puts its requests in sub-folders, so the pick walks
+    /// the tree and the engine reads it back as one collection.
+    #[test]
+    fn a_bruno_collection_folder_is_read_as_one_collection() {
+        let dir = temp_dir("bruno");
+        write_file(
+            &dir,
+            "bruno.json",
+            r#"{"version":"1","name":"Demo","type":"collection"}"#,
+        );
+        std::fs::create_dir_all(dir.join("Users")).unwrap();
+        write_file(&dir.join("Users"), "folder.bru", FOLDER_BRU);
+        write_file(&dir.join("Users"), "get.bru", BRU);
+
+        let files = super::bruno_collection_files(&dir).expect("a marked collection");
+        assert_eq!(files.len(), 3, "the marker and the two files below it");
+
+        let picked = super::read_bruno_collection(&dir, files);
+        assert!(picked.failure.is_none(), "{:?}", picked.failure);
+        assert!(picked.document.is_none(), "a collection is not a re-import");
+        assert_eq!(picked.parsed.collections.len(), 1);
+        assert_eq!(picked.parsed.collections[0].name, "Demo");
+        assert_eq!(picked.parsed.request_count(), 1);
+        let CollectionItem::Folder(folder) = &picked.parsed.collections[0].items[0] else {
+            panic!("expected the Users folder");
+        };
+        assert_eq!(folder.name, "Users");
+        assert_eq!(folder.items.len(), 1);
+    }
+
+    /// A link is not walked: one pointing at an ancestor would recurse until the
+    /// stack ran out, and one pointing elsewhere reads a tree nobody picked.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_inside_a_bruno_collection_is_not_followed() {
+        let dir = temp_dir("bruno-link");
+        write_file(
+            &dir,
+            "bruno.json",
+            r#"{"version":"1","name":"Demo","type":"collection"}"#,
+        );
+        write_file(&dir, "ping.bru", BRU);
+        std::os::unix::fs::symlink(&dir, dir.join("loop")).unwrap();
+
+        let files = super::bruno_collection_files(&dir).expect("a marked collection");
+        assert_eq!(files.len(), 2, "the marker and one request, once");
+    }
+
+    /// Picking the directory *above* a collection lands nothing, so the report
+    /// says which directory to pick instead of "no files here".
+    #[test]
+    fn picking_above_a_bruno_collection_names_the_collection_directory() {
+        let dir = temp_dir("above");
+        std::fs::create_dir_all(dir.join("Demo")).unwrap();
+        write_file(
+            &dir.join("Demo"),
+            "bruno.json",
+            r#"{"version":"1","name":"Demo","type":"collection"}"#,
+        );
+
+        let picked = super::read_folder_pick(vec![dir]).expect("a reason to give");
+        assert!(picked.parsed.collections.is_empty());
+        let failure = picked.failure.expect("the pick reports why");
+        assert!(failure.contains("pick that directory itself"), "{failure}");
+    }
+
+    /// An empty folder, and a folder with nothing readable in it, stay a
+    /// silent pick rather than a destination dialog with nothing in it.
+    #[test]
+    fn a_folder_with_no_readable_file_is_not_a_pick() {
+        let dir = temp_dir("unreadable");
+        write_file(&dir, "notes.txt", "not a request file");
+        assert!(super::read_folder_pick(vec![dir]).is_none());
     }
 
     /// Two files in one pick can name the same collection; the second is a

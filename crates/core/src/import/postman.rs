@@ -1,9 +1,11 @@
-//! Postman v2.1 collection import and export.
+//! Postman v2.1 collection and environment import and export.
 //!
 //! A Postman export is a tree of folders, each request a list of typed blocks
 //! (`url`, `header`, `body`, `auth`, …). Only what a rest client can represent
 //! is read: scripts, tests, and variables are dropped, and an unusable item is a
 //! [`Skip`], not a failed file. The tree is kept and [`export`] writes it back.
+//! A standalone environment export is a flat `{name, values}` bag that becomes
+//! one [`Environment`](crate::model::Environment).
 
 use serde_json::{json, Map, Value};
 
@@ -302,6 +304,58 @@ fn auth_of(auth: Option<&Value>) -> Auth {
 /// overwriting the previous one.
 fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+/// Read a standalone Postman environment export into one environment.
+///
+/// The export is `{name, values: [{key, value, type, enabled}]}`; a row marked
+/// `type: "secret"` becomes a secret value, so the store redacts it the way it
+/// redacts any other secret. A value Postman stored typed (a number or a
+/// boolean) is rendered the way it reads in Postman, not as JSON.
+pub fn parse_environment(text: &str, fallback_name: &str) -> crate::Result<BulkImport> {
+    let document: Value = serde_json::from_str(text)?;
+    let Some(values) = document.get("values").and_then(Value::as_array) else {
+        return Err(crate::Error::Other(
+            "postman: this file has no `values` list, so it is not an environment export"
+                .to_owned(),
+        ));
+    };
+    let name = document
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(fallback_name);
+
+    let mut vars = Vec::new();
+    for row in values {
+        let Some(key) = row.get("key").and_then(Value::as_str) else {
+            continue;
+        };
+        if key.is_empty() {
+            continue;
+        }
+        let value = match row.get("value") {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        };
+        let mut kv = Kv::new(key, value);
+        kv.enabled = row.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        kv.secret = row.get("type").and_then(Value::as_str) == Some("secret");
+        vars.push(kv);
+    }
+    if vars.is_empty() {
+        return Err(crate::Error::Other(format!(
+            "postman: {name} has no variables"
+        )));
+    }
+
+    Ok(BulkImport {
+        environments: vec![crate::model::Environment {
+            name: name.to_owned(),
+            vars,
+        }],
+        ..BulkImport::default()
+    })
 }
 
 /// Write one collection as a Postman v2.1 export.
@@ -728,5 +782,78 @@ mod tests {
             .headers
             .iter()
             .any(|header| header.key == "X-Off" && !header.enabled));
+    }
+
+    /// A redacted take on the shape Postman writes for one environment.
+    const ENVIRONMENT: &str = r#"{
+      "id": "123",
+      "name": "My Environment",
+      "values": [
+        { "key": "baseUrl", "value": "https://api.example.com", "type": "default", "enabled": true },
+        { "key": "token", "value": "{{ access_token }}", "type": "default", "enabled": true },
+        { "key": "retries", "value": 3, "type": "default", "enabled": true },
+        { "key": "apiKey", "value": "hello", "type": "secret", "enabled": false }
+      ],
+      "_postman_variable_scope": "environment",
+      "_postman_exported_using": "PostmanRuntime/1.0.0"
+    }"#;
+
+    #[test]
+    fn an_environment_export_becomes_one_environment() {
+        let import = parse_environment(ENVIRONMENT, "env.json").unwrap();
+        assert!(import.collections.is_empty());
+        let environment = import.environments.first().expect("one environment");
+        assert_eq!(environment.name, "My Environment");
+        assert_eq!(environment.vars.len(), 4);
+
+        let retries = environment
+            .vars
+            .iter()
+            .find(|kv| kv.key == "retries")
+            .expect("retries");
+        assert_eq!(
+            retries.value, "3",
+            "a typed value reads the way Postman shows it"
+        );
+        assert!(retries.enabled);
+
+        let token = environment
+            .vars
+            .iter()
+            .find(|kv| kv.key == "token")
+            .expect("token");
+        assert_eq!(
+            token.value, "{{ access_token }}",
+            "a template survives verbatim"
+        );
+        assert!(token.enabled);
+    }
+
+    #[test]
+    fn a_secret_row_imports_as_a_secret_and_a_disabled_row_stays_disabled() {
+        let import = parse_environment(ENVIRONMENT, "env.json").unwrap();
+        let environment = &import.environments[0];
+
+        let api_key = environment
+            .vars
+            .iter()
+            .find(|kv| kv.key == "apiKey")
+            .expect("apiKey");
+        assert!(
+            api_key.secret,
+            "Postman's `type: secret` marks our secret flag"
+        );
+        assert!(!api_key.enabled);
+    }
+
+    #[test]
+    fn a_file_with_no_values_is_refused_by_name() {
+        let error =
+            parse_environment(r#"{"name": "Empty", "values": []}"#, "env.json").unwrap_err();
+        assert!(error.to_string().contains("Empty"), "{error}");
+
+        let error =
+            parse_environment(r#"{"info": {"name": "Acme"}, "item": []}"#, "env.json").unwrap_err();
+        assert!(error.to_string().contains("not an environment"), "{error}");
     }
 }

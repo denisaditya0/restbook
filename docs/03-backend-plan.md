@@ -47,6 +47,7 @@ planned; the dev-only ones never reach a release build.
 | `serde_path_to_error` | an import error names `resources[2].request.url`, not serde's bare type | unassigned (import) |
 | `chacha20poly1305` + `base64` | an XChaCha20-Poly1305 envelope for `restbook.local.json` and for one shared value, text-encoded so it survives JSON | 0.3.2 |
 | `notify` | workspace file watch | B24 |
+| `jiff` or `time` | replace `chrono`, which is unmaintained upstream; every stored `received_at` is RFC 3339 text either one reads | B35 |
 | `insta`, `proptest`, `tempfile` (dev) | import snapshots, curl-tokenizer properties, real temp dirs | test only |
 
 The popular alternatives that target a ruled-out feature stay out, for the same
@@ -78,7 +79,7 @@ not do; the app's full directory tree is in
 | `Store` trait | `core` | `crates/core/src/` | `store.rs` | `Store`, `HistoryEntry`, `HistoryHit`, `Origin`, `Draft` |
 | Store implementations | `store` | `crates/store/src/` | `lib.rs`, `jsonl.rs`, `folder/`, `sqlcipher/` | memory, plaintext JSONL, folder workspace, encrypted database |
 | Headless harness | `devcli` | `crates/devcli/src/` | `main.rs` | `send` / `history` / `import` / `export` over the pipeline |
-| Import adapters | `core` | `crates/core/src/import/` | `curl.rs`, `har.rs`, `postman.rs`, `openapi.rs` | a foreign format → `RequestDef` |
+| Import adapters | `core` | `crates/core/src/import/` | `bruno.rs`, `curl.rs`, `har.rs`, `insomnia.rs`, `openapi.rs`, `postman.rs` | a foreign format → `RequestDef` |
 | Errors | `core` | `crates/core/src/` | `error.rs` | typed failures the UI renders verbatim |
 | Fake transport | `core` | `crates/core/src/` | `testing.rs` | an offline `FakeTransport` for engine tests |
 | Send orchestration | `app` | `crates/app/src/workspace/` | `send.rs` | the only glue: prepare → transport → history → `Document` notify |

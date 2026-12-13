@@ -29,7 +29,9 @@ its AGPL code is used (see the ledger).
 - Environments, secret variables, `{{var}}` interpolation with scope precedence
 - Collections with nested folders and search
 - Encrypted, searchable history of every request and response
-- Import: Postman v2.1, OpenAPI 3, HAR, curl. Export: Postman/OpenAPI JSON
+- Import: Postman v2.1 and its environment exports, OpenAPI 3, HAR, curl,
+  Bruno (`.bru`, YAML, `opencollection`), Insomnia v4/v5. Export:
+  Postman/OpenAPI JSON
 - Cookie jar, redirects, timeout, proxy, custom CA, mTLS
 - Tabs, keyboard shortcuts, light/dark
 
