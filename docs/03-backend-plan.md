@@ -47,6 +47,7 @@ planned; the dev-only ones never reach a release build.
 | `serde_path_to_error` | an import error names `resources[2].request.url`, not serde's bare type | unassigned (import) |
 | `chacha20poly1305` + `base64` | an XChaCha20-Poly1305 envelope for `restbook.local.json` and for one shared value, text-encoded so it survives JSON | 0.3.2 |
 | `notify` | workspace file watch | B24 |
+| `jiff` or `time` | replace `chrono`, which is unmaintained upstream; every stored `received_at` is RFC 3339 text either one reads | B35 |
 | `insta`, `proptest`, `tempfile` (dev) | import snapshots, curl-tokenizer properties, real temp dirs | test only |
 
 The popular alternatives that target a ruled-out feature stay out, for the same
